@@ -53,7 +53,7 @@ async fn save_config(
         && check_models_ready(&saved.models_dir)
     {
         let app_clone = app.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let st = app_clone.state::<AppState>();
             let _ = st.ensure_models_loaded(&app_clone).await;
         });
@@ -78,7 +78,7 @@ async fn run_preflight_check(
         }
         outcome.config
     };
-    tokio::task::spawn_blocking(move || run_preflight(&cfg))
+    tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
         .await
         .map_err(|e| format!("环境探测失败: {}", e))
 }
@@ -515,6 +515,21 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = ensure_dirs();
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = paths::logs_dir().join("panic.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(f, "[{}] PANIC: {}", ts, info);
+        }
+    }));
     let cfg_mgr = ConfigManager::load_or_init(config_path());
     let db = Database::open(&db_path()).expect("无法初始化 SQLite 数据库");
     let app_state = AppState::new(cfg_mgr, db);
@@ -535,7 +550,7 @@ pub fn run() {
                 let st = app_clone.state::<AppState>();
                 let cfg = st.config.lock().await.get();
                 if cfg.load_policy == "auto" {
-                    let report = tokio::task::spawn_blocking(move || run_preflight(&cfg))
+                    let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
                         .await
                         .ok();
                     if let Some(r) = report {

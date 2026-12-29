@@ -169,7 +169,7 @@ impl WorkerClient {
             Arc::new(Mutex::new(HashMap::new()));
 
         // Spawn stderr log task
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             let log_path = worker_log_path();
             if let Some(parent) = log_path.parent() {
@@ -185,7 +185,7 @@ impl WorkerClient {
 
         // Spawn stdout NDJSON reader task
         let pending_clone = Arc::clone(&pending);
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();

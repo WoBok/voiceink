@@ -113,7 +113,7 @@ impl AppState {
             cm.reload_if_changed(false).config
         };
 
-        let report = tokio::task::spawn_blocking(move || run_preflight(&cfg))
+        let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
             .await
             .map_err(|e| format!("环境探测异常: {}", e))?;
 
@@ -203,7 +203,7 @@ impl AppState {
             let mut cm = self.config.lock().await;
             cm.reload_if_changed(false).config
         };
-        let report = tokio::task::spawn_blocking(move || run_preflight(&cfg))
+        let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
             .await
             .map_err(|e| format!("环境探测异常: {}", e))?;
 
@@ -225,7 +225,7 @@ impl AppState {
 
         let app_clone = app.clone();
         let target_clone = dir.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let res = worker
                 .call(
                     "download_models",
@@ -292,7 +292,7 @@ impl AppState {
 }
 
 fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerEvent>) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let mut last_para_chars: usize = 0;
         while let Some(ev) = rx.recv().await {
             let state = app.state::<AppState>();
@@ -436,7 +436,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerEvent>
 }
 
 pub fn trigger_queue_runner(app: AppHandle) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         {
             let mut busy = state.queue_busy.lock().await;
@@ -705,7 +705,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
 
             // Cleanup stale caches opportunistically
             let root = cache_dir();
-            tokio::task::spawn_blocking(move || cleanup_cache(&root));
+            tauri::async_runtime::spawn_blocking(move || cleanup_cache(&root));
             Ok(())
         }
         Err(err) => {
@@ -766,11 +766,11 @@ async fn current_state_is_stopped(app: &AppHandle, task_id: &str) -> bool {
 pub fn spawn_background_monitors(app: AppHandle) {
     // 1. GPU telemetry poller (1s when busy, 2s when idle)
     let app_gpu = app.clone();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         loop {
             let state = app_gpu.state::<AppState>();
             let busy = *state.queue_busy.lock().await;
-            let gpu = tokio::task::spawn_blocking(crate::preflight::query_gpu)
+            let gpu = tauri::async_runtime::spawn_blocking(crate::preflight::query_gpu)
                 .await
                 .ok();
             if let Some(telemetry) = gpu {
@@ -782,7 +782,7 @@ pub fn spawn_background_monitors(app: AppHandle) {
 
     // 2. Idle auto-unload watcher
     let app_idle = app.clone();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let state = app_idle.state::<AppState>();
