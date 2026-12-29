@@ -1,12 +1,20 @@
 use crate::config::AppConfig;
+use crate::models::{all_models, find_model_dir, find_vad_dir, get_model_spec, normalize_model_id};
 use crate::paths::{apply_no_window_std, recommended_ffmpeg_exe, recommended_venv_python};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const ASR_REPO_ID: &str = "FunAudioLLM/Fun-ASR-Nano-2512";
-pub const VAD_REPO_ID: &str = "iic/speech_fsmn_vad_zh-cn-16k-common-pytorch";
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelEntryStatus {
+    pub id: String,
+    pub name: String,
+    pub repo_id: String,
+    pub ready: bool,
+    pub dir: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,10 +42,14 @@ pub struct CheckItem {
 #[serde(rename_all = "camelCase")]
 pub struct ModelStatus {
     pub ready: bool,
+    pub any_ready: bool,
+    pub active_model_id: String,
     pub active_dir: String,
     pub asr_dir: Option<String>,
     pub vad_dir: Option<String>,
+    pub vad_ready: bool,
     pub detected_cache_dir: Option<String>,
+    pub available_models: Vec<ModelEntryStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,7 +280,7 @@ try:
 except Exception as e:
     info["torch_cuda_err"] = f"{type(e).__name__}: {e}"
 
-for pkg in ("funasr", "modelscope", "torchaudio", "soundfile", "numpy"):
+for pkg in ("funasr", "modelscope", "torchaudio", "soundfile", "numpy", "sentencepiece"):
     try:
         if importlib.util.find_spec(pkg) is None:
             info["missing_deps"].append(pkg)
@@ -404,7 +416,7 @@ fn score_python_probe(p: &PythonProbe) -> i32 {
     if p.missing_deps.is_empty() {
         score += 80;
     } else {
-        score += (5 - p.missing_deps.len() as i32).max(0) * 5;
+        score += (6 - p.missing_deps.len() as i32).max(0) * 5;
     }
     score
 }
@@ -454,73 +466,62 @@ fn check_ffmpeg_version(exe: &str) -> Result<String, String> {
     Ok(first)
 }
 
-fn check_repo_dirs(base: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
-    let asr_candidates = [
-        base.join("FunAudioLLM").join("Fun-ASR-Nano-2512"),
-        base.join("models").join("FunAudioLLM").join("Fun-ASR-Nano-2512"),
-        base.join("Fun-ASR-Nano-2512"),
-    ];
-    let vad_candidates = [
-        base.join("iic").join("speech_fsmn_vad_zh-cn-16k-common-pytorch"),
-        base.join("models").join("iic").join("speech_fsmn_vad_zh-cn-16k-common-pytorch"),
-        base.join("speech_fsmn_vad_zh-cn-16k-common-pytorch"),
-    ];
-
-    let asr = asr_candidates.into_iter().find(|d| is_asr_dir_complete(d));
-    let vad = vad_candidates.into_iter().find(|d| is_vad_dir_complete(d));
-    (asr, vad)
-}
-
-fn is_asr_dir_complete(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let has_meta = dir.join("model.py").is_file()
-        || dir.join("config.yaml").is_file()
-        || dir.join("configuration.json").is_file();
-    let has_weight = std::fs::read_dir(dir)
-        .ok()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok()).any(|e| {
-                let name = e.file_name().to_string_lossy().to_lowercase();
-                name.ends_with(".pt") || name.ends_with(".safetensors") || name.ends_with(".bin")
-            })
+fn inspect_models_in_base(base: &Path, active_model_id: &str) -> (Vec<ModelEntryStatus>, Option<PathBuf>, Option<PathBuf>) {
+    let entries: Vec<ModelEntryStatus> = all_models()
+        .iter()
+        .map(|spec| {
+            let dir = find_model_dir(base, spec.id);
+            ModelEntryStatus {
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                repo_id: spec.repo_id.to_string(),
+                ready: dir.is_some(),
+                dir: dir.map(|p| p.to_string_lossy().to_string()),
+            }
         })
-        .unwrap_or(false);
-    has_meta && has_weight
+        .collect();
+    let active_asr = entries
+        .iter()
+        .find(|e| e.id == active_model_id)
+        .and_then(|e| e.dir.as_ref().map(PathBuf::from));
+    let vad = find_vad_dir(base);
+    (entries, active_asr, vad)
 }
 
-fn is_vad_dir_complete(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let has_cfg = dir.join("configuration.json").is_file() || dir.join("config.yaml").is_file();
-    let has_weight = dir.join("model.pt").is_file()
-        || std::fs::read_dir(dir)
-            .ok()
-            .map(|rd| {
-                rd.filter_map(|e| e.ok()).any(|e| {
-                    let name = e.file_name().to_string_lossy().to_lowercase();
-                    name.ends_with(".pt") || name.ends_with(".bin")
-                })
-            })
-            .unwrap_or(false);
-    has_cfg && has_weight
+fn empty_model_entries() -> Vec<ModelEntryStatus> {
+    all_models()
+        .iter()
+        .map(|spec| ModelEntryStatus {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            repo_id: spec.repo_id.to_string(),
+            ready: false,
+            dir: None,
+        })
+        .collect()
 }
 
-pub fn check_models(manual_models_dir: &str) -> (ModelStatus, String) {
+pub fn check_models(manual_models_dir: &str, active_model_id: &str) -> (ModelStatus, String) {
+    let active_id = normalize_model_id(active_model_id);
     let trimmed = manual_models_dir.trim();
     if !trimmed.is_empty() {
         let base = PathBuf::from(trimmed);
-        let (asr, vad) = check_repo_dirs(&base);
-        let ready = asr.is_some() && vad.is_some();
+        let (entries, active_asr, vad) = inspect_models_in_base(&base, &active_id);
+        let vad_ready = vad.is_some();
+        let any_asr_ready = entries.iter().any(|e| e.ready);
+        let ready = active_asr.is_some() && vad_ready;
+        let any_ready = any_asr_ready && vad_ready;
         return (
             ModelStatus {
                 ready,
+                any_ready,
+                active_model_id: active_id,
                 active_dir: trimmed.to_string(),
-                asr_dir: asr.map(|p| p.to_string_lossy().to_string()),
+                asr_dir: active_asr.map(|p| p.to_string_lossy().to_string()),
                 vad_dir: vad.map(|p| p.to_string_lossy().to_string()),
+                vad_ready,
                 detected_cache_dir: None,
+                available_models: entries,
             },
             "manual".to_string(),
         );
@@ -540,38 +541,42 @@ pub fn check_models(manual_models_dir: &str) -> (ModelStatus, String) {
         cache_roots.push(hub);
     }
 
-    let mut detected: Option<(PathBuf, PathBuf, PathBuf)> = None;
     for root in cache_roots {
         if !root.is_dir() {
             continue;
         }
-        let (asr, vad) = check_repo_dirs(&root);
-        if let (Some(a), Some(v)) = (asr, vad) {
-            detected = Some((root, a, v));
-            break;
+        let (entries, active_asr, vad) = inspect_models_in_base(&root, &active_id);
+        let vad_ready = vad.is_some();
+        let any_asr_ready = entries.iter().any(|e| e.ready);
+        if vad_ready && any_asr_ready {
+            return (
+                ModelStatus {
+                    ready: false,
+                    any_ready: true,
+                    active_model_id: active_id,
+                    active_dir: String::new(),
+                    asr_dir: active_asr.map(|p| p.to_string_lossy().to_string()),
+                    vad_dir: vad.map(|p| p.to_string_lossy().to_string()),
+                    vad_ready: true,
+                    detected_cache_dir: Some(root.to_string_lossy().to_string()),
+                    available_models: entries,
+                },
+                "cache".to_string(),
+            );
         }
-    }
-
-    if let Some((root, asr, vad)) = detected {
-        return (
-            ModelStatus {
-                ready: false, // Surface one-click reuse prompt instead of silently writing config
-                active_dir: String::new(),
-                asr_dir: Some(asr.to_string_lossy().to_string()),
-                vad_dir: Some(vad.to_string_lossy().to_string()),
-                detected_cache_dir: Some(root.to_string_lossy().to_string()),
-            },
-            "cache".to_string(),
-        );
     }
 
     (
         ModelStatus {
             ready: false,
+            any_ready: false,
+            active_model_id: active_id,
             active_dir: String::new(),
             asr_dir: None,
             vad_dir: None,
+            vad_ready: false,
             detected_cache_dir: None,
+            available_models: empty_model_entries(),
         },
         "none".to_string(),
     )
@@ -581,6 +586,8 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
     // Run GPU & FFmpeg & model probes on threads while probing Python candidates
     let manual_ffmpeg = cfg.ffmpeg_path.clone();
     let manual_models = cfg.models_dir.clone();
+    let active_model_id = normalize_model_id(&cfg.model_id);
+    let _active_spec = get_model_spec(&active_model_id);
 
     let gpu_handle = std::thread::spawn(query_gpu);
     let ffmpeg_handle = std::thread::spawn(move || {
@@ -588,7 +595,7 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
         let check = match &resolved {
             Some(exe) => match check_ffmpeg_version(exe) {
                 Ok(ver) => (true, ver, "ok".to_string()),
-                Err(err) => (false, format!("{}（{}）", exe, err), "exec_failed".to_string()),
+                Err(err) => (false, format!("{} · {}", exe, err), "exec_failed".to_string()),
             },
             None => (
                 false,
@@ -598,7 +605,7 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
         };
         (resolved, source, check)
     });
-    let models_handle = std::thread::spawn(move || check_models(&manual_models));
+    let models_handle = std::thread::spawn(move || check_models(&manual_models, &active_model_id));
 
     // Python selection
     let manual_py = cfg.python_path.trim();
@@ -639,10 +646,14 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
     let (models, models_source) = models_handle.join().unwrap_or((
         ModelStatus {
             ready: false,
+            any_ready: false,
+            active_model_id: normalize_model_id(&cfg.model_id),
             active_dir: String::new(),
             asr_dir: None,
             vad_dir: None,
+            vad_ready: false,
             detected_cache_dir: None,
+            available_models: empty_model_entries(),
         },
         "none".to_string(),
     ));
@@ -786,14 +797,14 @@ fn build_python_check_items(selected_py: Option<&PythonProbe>) -> (CheckItem, Ch
                 "ok"
             };
             let env_note = if py_ok && !p.is_venv {
-                "（当前为全局 Python，建议后续迁移至独立虚拟环境）"
+                " · 全局 Python"
             } else {
                 ""
             };
             let py_detail = if !p.exists {
                 format!("解释器不存在：{}", p.path)
             } else if !p.is_x64 {
-                format!("非 64 位 Python（{}）：{}", p.version, p.path)
+                format!("非 64 位 Python {}：{}", p.version, p.path)
             } else if !is_supported_py_version(&p.version) {
                 format!("版本 {} 不在 3.10–3.12 支持范围：{}", p.version, p.path)
             } else {
@@ -808,7 +819,7 @@ fn build_python_check_items(selected_py: Option<&PythonProbe>) -> (CheckItem, Ch
                 )
             } else if let Some(ref ver) = p.torch_version {
                 if ver.contains("+cpu") {
-                    (false, format!("已安装 torch {}（仅 CPU 版，无法调用 CUDA）", ver), "cpu_only")
+                    (false, format!("已安装 torch {}，仅支持 CPU，无法调用 CUDA", ver), "cpu_only")
                 } else {
                     (
                         false,
@@ -821,14 +832,14 @@ fn build_python_check_items(selected_py: Option<&PythonProbe>) -> (CheckItem, Ch
                     )
                 }
             } else {
-                (false, "当前环境尚未安装 PyTorch（torch）".to_string(), "missing_torch")
+                (false, "当前环境尚未安装 PyTorch".to_string(), "missing_torch")
             };
 
             let (d_ok, d_detail, d_code) = if p.missing_deps.is_empty() {
                 (
                     true,
                     if p.deps_versions.is_empty() {
-                        "funasr、modelscope、torchaudio、soundfile、numpy 均可导入".to_string()
+                        "funasr、modelscope、torchaudio、soundfile、numpy、sentencepiece 均可导入".to_string()
                     } else {
                         p.deps_versions.clone()
                     },

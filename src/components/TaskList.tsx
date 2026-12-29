@@ -20,6 +20,7 @@ interface TaskListProps {
   onRequeue: (task: TaskRecord) => void;
   onCancel: (task: TaskRecord) => void;
   onRerun: (task: TaskRecord) => void;
+  onRerunModel: (task: TaskRecord) => void;
   onOpenFolder: (task: TaskRecord) => void;
   onArchive: (task: TaskRecord, archived: boolean) => void;
   onDelete: (task: TaskRecord) => void;
@@ -79,6 +80,7 @@ export const TaskList: React.FC<TaskListProps> = ({
   onRequeue,
   onCancel,
   onRerun,
+  onRerunModel,
   onOpenFolder,
   onArchive,
   onDelete,
@@ -354,6 +356,9 @@ export const TaskList: React.FC<TaskListProps> = ({
                   )}
                   {(historyOn || t.state === 'done') && (
                     <>
+                      <button type="button" title="用当前模型重跑" aria-label="用当前模型重跑" onClick={() => onRerunModel(t)}>
+                        <Icon name="bolt" />
+                      </button>
                       <button type="button" title="热词重跑" aria-label="热词重跑" onClick={() => onRerun(t)}>
                         <Icon name="redo" />
                       </button>
@@ -384,7 +389,8 @@ export const TaskList: React.FC<TaskListProps> = ({
             onClick={() => { setManageMenu(null); onStartAll(); }}
           >
             <Icon name="start" />
-            全部开始 ({startableCount})
+            <span>全部开始</span>
+            <span className="menu-num">{startableCount}</span>
           </button>
           <button
             type="button"
@@ -392,7 +398,8 @@ export const TaskList: React.FC<TaskListProps> = ({
             onClick={() => { setManageMenu(null); onCancelAll(); }}
           >
             <Icon name="close" />
-            全部取消 ({cancellableCount})
+            <span>全部取消</span>
+            <span className="menu-num">{cancellableCount}</span>
           </button>
           <div className="menu-sep" />
           <button
@@ -401,7 +408,8 @@ export const TaskList: React.FC<TaskListProps> = ({
             onClick={() => { setManageMenu(null); onClearStopped(); }}
           >
             <Icon name="bin" />
-            清除已取消 / 失败 ({stoppedCount})
+            <span>清除已取消 / 失败</span>
+            <span className="menu-num">{stoppedCount}</span>
           </button>
           <button
             type="button"
@@ -409,7 +417,8 @@ export const TaskList: React.FC<TaskListProps> = ({
             onClick={() => { setManageMenu(null); onClearQueue(); }}
           >
             <Icon name="bin" />
-            清空当前队列 ({queueTasks.length})
+            <span>清空当前队列</span>
+            <span className="menu-num">{queueTasks.length}</span>
           </button>
         </div>
       )}
@@ -451,10 +460,16 @@ export const TaskList: React.FC<TaskListProps> = ({
             </button>
           )}
           {(menuTask.task.isArchived || menuTask.task.state === 'done') && (
-            <button type="button" onClick={() => { onRerun(menuTask.task); setMenuTask(null); }}>
-              <Icon name="redo" />
-              热词重跑
-            </button>
+            <>
+              <button type="button" onClick={() => { onRerunModel(menuTask.task); setMenuTask(null); }}>
+                <Icon name="bolt" />
+                用当前模型重跑
+              </button>
+              <button type="button" onClick={() => { onRerun(menuTask.task); setMenuTask(null); }}>
+                <Icon name="redo" />
+                热词重跑
+              </button>
+            </>
           )}
           <button type="button" onClick={() => { onOpenFolder(menuTask.task); setMenuTask(null); }}>
             <Icon name="folder" />

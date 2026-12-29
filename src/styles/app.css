@@ -1564,3 +1564,249 @@ pre {
     transition: none !important;
   }
 }
+
+/* Dual-model switcher, choice modal, and menu counts */
+.statusbar .model-trigger {
+  font-weight: 500;
+  color: var(--ink);
+  padding: 0 8px;
+  gap: 6px;
+  min-height: 30px;
+}
+
+.statusbar .model-trigger:hover:enabled {
+  background: var(--hover);
+}
+
+.modelbox {
+  width: 392px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.model-list {
+  display: grid;
+  gap: 8px;
+}
+
+.model-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.model-card:hover {
+  border-color: var(--dash);
+  background: var(--sub);
+}
+
+.model-card.active {
+  border-color: var(--action);
+  background: var(--tint);
+}
+
+.model-card-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.model-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--sm);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.model-tag {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+  color: var(--strong);
+  font-weight: 600;
+}
+
+.model-tag.fast {
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+
+.model-card-desc {
+  font-size: var(--tiny);
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.model-card-meta {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.model-card-side {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+  font-size: var(--tiny);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.model-card-side .current-label {
+  color: var(--strong);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-card-side .dl-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: var(--tiny);
+}
+
+.model-foot {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--tiny);
+  color: var(--muted);
+}
+
+.hot-warn {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--amber) 24%, var(--line));
+  color: var(--amber);
+  font-size: var(--tiny);
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hot-warn span {
+  min-width: 0;
+}
+
+.hot-warn .link-btn {
+  min-height: 24px;
+  padding: 0 6px;
+  font-size: var(--tiny);
+  color: var(--strong);
+  white-space: nowrap;
+  flex: none;
+}
+
+.choice-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 3px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  text-align: left;
+  white-space: normal;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+
+.choice-btn:hover:enabled {
+  border-color: var(--dash);
+  background: var(--sub);
+}
+
+.choice-btn.primary-choice {
+  border-color: var(--action);
+  background: var(--tint);
+}
+
+.choice-btn.primary-choice:hover:enabled {
+  background: var(--pressed);
+}
+
+.choice-btn b {
+  font-size: var(--sm);
+  color: var(--ink);
+}
+
+.choice-btn small {
+  font-size: var(--tiny);
+  color: var(--muted);
+  line-height: 1.45;
+  font-weight: 400;
+}
+
+.dl-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+}
+
+.dl-check-row input[type="checkbox"] {
+  margin-top: 3px;
+  flex: none;
+}
+
+.dl-check-row.disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+
+.download-row .spaced > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.popup.menu button .menu-num {
+  margin-left: auto;
+  padding-left: 14px;
+  font-size: var(--tiny);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.popup.menu button.bad .menu-num {
+  color: color-mix(in srgb, var(--red) 80%, var(--muted));
+}
+

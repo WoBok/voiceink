@@ -1,10 +1,12 @@
 use crate::config::AppConfig;
+use crate::models::{get_model_spec, VAD_REPO_ID};
 use crate::paths::{config_path, local_data_dir};
 use crate::preflight::PreflightReport;
 
 pub fn build_agent_prompt(cfg: &AppConfig, report: &PreflightReport) -> String {
     let cfg_path = config_path().to_string_lossy().to_string();
     let default_root = local_data_dir().to_string_lossy().to_string();
+    let active_spec = get_model_spec(&cfg.model_id);
 
     let gpu_line = if report.gpu.available {
         let gb = report.gpu.total_mb as f64 / 1024.0;
@@ -81,7 +83,9 @@ pub fn build_agent_prompt(cfg: &AppConfig, report: &PreflightReport) -> String {
 - 当前探测到的 FFmpeg：`{detected_ff}`
 - 用户配置的模型缓存目录：{models_dir}
 - 默认建议根目录：`{default_root}`
-- 目标模型：`FunAudioLLM/Fun-ASR-Nano-2512` 与 `iic/speech_fsmn_vad_zh-cn-16k-common-pytorch`
+- 当前选用识别模型：`{active_model_name}`（`{active_model_repo}`）
+- 支持的识别模型：`FunAudioLLM/Fun-ASR-Nano-2512`、`iic/SenseVoiceSmall`
+- 共用切片模型：`{vad_repo}`
 
 ## 环境检测结果（{passed}/{total} 通过）
 {checks_md}
@@ -94,15 +98,22 @@ pub fn build_agent_prompt(cfg: &AppConfig, report: &PreflightReport) -> String {
 在新建目录或下载任何大文件前，请先只读检查本机已有资源，能安全复用则优先复用：
 1. **已有独立虚拟环境**：检查本机是否已有可用的隔离环境（venv / Conda，Python 3.10–3.12 x64），若已装好可用 CUDA 版 `torch` / `funasr` 则直接复用。
 2. **已有 FFmpeg**：检查 PATH 或常见工具目录（Scoop / Winget / Chocolatey 等）中是否已有可用的 `ffmpeg.exe` 与 `ffprobe.exe`。
-3. **已有模型缓存**：检查用户已有目录或 `%USERPROFILE%\.cache\modelscope` 中是否已下载目标模型。
+3. **已有模型缓存**：检查用户已有目录或 `%USERPROFILE%\.cache\modelscope` 中是否已下载 `FunAudioLLM/Fun-ASR-Nano-2512`、`iic/SenseVoiceSmall` 与 `{vad_repo}`。
 4. **本地包缓存**：安装依赖时允许复用本机已有 `pip` / `uv` wheel 缓存，减少重复下载。
 5. **复用安全红线**：禁止直接向系统全局 Python 或用户其他项目的虚拟环境中安装、升级或降级依赖；禁止修改显卡驱动或系统全局 PATH；禁止删除用户原有模型或项目文件。
 
-### 第 2 步：若需新建或下载依赖，先询问用户安装位置
+### 第 2 步：若需新建环境或下载，一次向用户确认安装位置与模型选择
 如果第 1 步已能全部复用、无需新建目录或下载大文件，可跳过询问直接进入验收与配置回写。
-否则（完整新建约需 **4～6 GB** 空间），**在创建目录或下载前必须先暂停并向用户确认**：
-- **选项 A（默认用户目录）**：安装到 `{default_root}`
-- **选项 B（自定义独立目录）**：请用户输入一个完整的自定义文件夹路径（例如 `D:\Projects\AIProjects\VoiceInkEnvironment`）
+否则，**在创建目录或下载前必须先暂停，在同一次提问中向用户确认以下两项**：
+
+1. **安装位置**（仅运行环境约需 4～6 GB）：
+   - **选项 A（默认用户目录）**：`{default_root}`
+   - **选项 B（自定义独立目录）**：请用户输入完整的自定义文件夹路径（例如 `D:\Projects\AIProjects\VoiceInkEnvironment`）
+2. **是否顺便下载模型**（若第 1 步未发现可复用缓存，未经用户明确同意禁止擅自预下载全部模型）：
+   - **暂不下载**：只配好运行环境，稍后在声印软件内按需勾选下载
+   - **精准模型**：下载 `FunAudioLLM/Fun-ASR-Nano-2512` 与 `{vad_repo}`（约 1.7 GB）
+   - **极速模型**：下载 `iic/SenseVoiceSmall` 与 `{vad_repo}`（约 1.0 GB）
+   - **两个都要**：下载 `FunAudioLLM/Fun-ASR-Nano-2512`、`iic/SenseVoiceSmall` 与 `{vad_repo}`（约 2.6 GB）
 
 待用户确认根目录 `<ROOT>` 后，将所有新建内容统一收口到 `<ROOT>` 下，保持完全独立、不受外部环境破坏影响：
 ```text
@@ -118,7 +129,7 @@ pub fn build_agent_prompt(cfg: &AppConfig, report: &PreflightReport) -> String {
 ### 第 3 步：需要下载时，优先使用国内安全可信的镜像源
 所有下载必须满足：**仅使用国内知名高校或云厂商的官方 HTTPS 镜像**，禁止使用来路不明的第三方网盘或私人反代，禁止跳过 TLS/SSL 证书校验，且仅在当前命令或进程环境变量中临时指定源（不修改用户全局 pip / uv 配置）。若镜像缺少目标版本，自动平滑回退到官方源：
 
-1. **普通 PyPI 依赖**（`funasr`、`modelscope`、`soundfile`、`numpy` 等）：
+1. **普通 PyPI 依赖**（`funasr`、`modelscope`、`soundfile`、`numpy`、`sentencepiece` 等）：
    - 优先顺序：
      1. 清华 TUNA：`https://pypi.tuna.tsinghua.edu.cn/simple`
      2. 阿里云：`https://mirrors.aliyun.com/pypi/simple/`
@@ -132,8 +143,9 @@ pub fn build_agent_prompt(cfg: &AppConfig, report: &PreflightReport) -> String {
    - 若升级或重装 PyTorch，先记录 `pip freeze`；遇到依赖冲突先向用户报告，禁止盲目强制覆盖。
 3. **独立 Python 运行时**（若使用 `uv` 安装）：
    - 优先通过国内可信镜像（如南京大学镜像 `UV_PYTHON_INSTALL_MIRROR=https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone`）加速；不可达时回退官方源。
-4. **模型权重**：
+4. **模型权重**（仅在用户第 2 步同意顺便下载时执行）：
    - 使用阿里魔搭社区（ModelScope，`modelscope.cn`，国内直连高速），不走 HuggingFace。
+   - 使用 `snapshot_download(repo_id, local_dir='<ROOT>\\models\\<repo_id>')` 下载，确保软件可直接识别复用。
 5. **FFmpeg Windows x64**（需同时包含 `ffmpeg.exe` 与 `ffprobe.exe`）：
    - 仅使用 FFmpeg 官网认可的构建来源（Gyan.dev / BtbN，可通过 `winget` 的 `Gyan.FFmpeg` 或国内可信开源镜像获取原包），解压到 `<ROOT>\tools\ffmpeg\bin\` 并校验版本输出。
 
@@ -144,7 +156,7 @@ $py = '{verify_py}'
 $ffmpeg = '{verify_ff}'
 nvidia-smi
 & $py -m pip check
-& $py -c "import sys,torch,torchaudio,funasr,modelscope,soundfile,numpy; assert sys.prefix != sys.base_prefix, 'not in venv'; print(sys.executable, torch.__version__, torchaudio.__version__); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0)); print(torch.ones(1, device='cuda'))"
+& $py -c "import sys,torch,torchaudio,funasr,modelscope,soundfile,numpy,sentencepiece; assert sys.prefix != sys.base_prefix, 'not in venv'; print(sys.executable, torch.__version__, torchaudio.__version__); assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0)); print(torch.ones(1, device='cuda'))"
 & $ffmpeg -version
 ```
 2. 验收通过后，若创建了 `<ROOT>\.cache\`，将其清理以释放磁盘空间（不要删除用户原本的全局缓存）。
@@ -152,6 +164,7 @@ nvidia-smi
    - `pythonPath`
    - `ffmpegPath`
    - `modelsDir`（若本次在 `<ROOT>\models` 新建或确认了可复用的模型目录）
+   - 若用户第 2 步仅选择下载了 `iic/SenseVoiceSmall`，可同时将 `modelId` 设为 `"sensevoice-small"`
    以合法 UTF-8 JSON 保存。
 4. 完成后提醒用户在声印（VoiceInk）内直接点击「重新检测」；软件会先热重载 `config.json` 再复检确认 5/5 通过。"#,
         gpu_line = gpu_line,
@@ -161,6 +174,9 @@ nvidia-smi
         detected_ff = detected_ff,
         models_dir = models_dir,
         default_root = default_root,
+        active_model_name = active_spec.name,
+        active_model_repo = active_spec.repo_id,
+        vad_repo = VAD_REPO_ID,
         passed = report.passed,
         total = report.total,
         checks_md = checks_md,
@@ -172,7 +188,7 @@ nvidia-smi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preflight::{CheckItem, GpuTelemetry, ModelStatus, ResolvedTools};
+    use crate::preflight::{CheckItem, GpuTelemetry, ModelEntryStatus, ModelStatus, ResolvedTools};
 
     #[test]
     fn prompt_contains_reuse_dir_choice_mirrors_and_dynamic_values() {
@@ -208,10 +224,20 @@ mod tests {
             },
             models: ModelStatus {
                 ready: false,
+                any_ready: false,
+                active_model_id: "fun-asr-nano".to_string(),
                 active_dir: String::new(),
                 asr_dir: None,
                 vad_dir: None,
+                vad_ready: false,
                 detected_cache_dir: None,
+                available_models: vec![ModelEntryStatus {
+                    id: "fun-asr-nano".to_string(),
+                    name: "Fun-ASR-Nano-2512".to_string(),
+                    repo_id: "FunAudioLLM/Fun-ASR-Nano-2512".to_string(),
+                    ready: false,
+                    dir: None,
+                }],
             },
             agent_prompt: String::new(),
             checked_at: 0,
@@ -219,18 +245,18 @@ mod tests {
 
         let out = build_agent_prompt(&cfg, &report);
 
-        // Reuse-first and directory choice
         assert!(out.contains("只读盘点，优先复用本机已有资源"));
         assert!(out.contains("选项 A（默认用户目录）"));
         assert!(out.contains("选项 B（自定义独立目录）"));
+        assert!(out.contains("是否顺便下载模型"));
+        assert!(out.contains("iic/SenseVoiceSmall"));
+        assert!(out.contains("sentencepiece"));
         assert!(out.contains("D:\\Projects\\AIProjects\\VoiceInkEnvironment"));
 
-        // Self-contained layout
         for part in ["python\\", "venv\\", "tools\\ffmpeg\\bin\\", "models\\", ".cache\\"] {
             assert!(out.contains(part), "missing layout entry: {part}");
         }
 
-        // Domestic trusted mirrors & official fallbacks
         for url in [
             "https://pypi.tuna.tsinghua.edu.cn/simple",
             "https://mirrors.aliyun.com/pypi/simple/",
@@ -245,18 +271,17 @@ mod tests {
             assert!(out.contains(url), "missing mirror/source url: {url}");
         }
 
-        // Verification & config.json write-back
         assert!(out.contains("sys.prefix != sys.base_prefix"));
-        assert!(out.contains("soundfile,numpy"));
+        assert!(out.contains("soundfile,numpy,sentencepiece"));
         assert!(out.contains("pythonPath"));
         assert!(out.contains("ffmpegPath"));
         assert!(out.contains("modelsDir"));
+        assert!(out.contains("modelId"));
         assert!(out.contains("config.json"));
         assert!(out.contains("Test GPU"));
         assert!(out.contains("<实际 python.exe 绝对路径>"));
         assert!(out.contains("<实际 ffmpeg.exe 绝对路径>"));
 
-        // No hardcoded GPU model or user-specific path
         assert!(!out.contains("4070"));
         assert!(!out.contains("NVIDIA GeForce"));
     }

@@ -3,12 +3,14 @@ use crate::db::{compute_paragraph_idx, now_ms, Database, SegmentRecord, TaskReco
 use crate::export::auto_save_task;
 use crate::filler::FillerOptions;
 use crate::media::{cleanup_cache, compute_waveform_bins, extract_audio_wav, probe_media, AudioExtractError};
+use crate::models::{find_model_dir, find_vad_dir, get_model_spec, normalize_model_id, VAD_REPO_ID};
 use crate::paths::cache_dir;
-use crate::preflight::{check_models, resolve_ffmpeg, run_preflight, ASR_REPO_ID, VAD_REPO_ID};
+use crate::preflight::{check_models, resolve_ffmpeg, run_preflight};
 use crate::worker::{WorkerClient, WorkerStreamItem};
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -21,6 +23,8 @@ pub struct ModelLifecycleState {
     pub status: String, // "idle" | "loading" | "ready" | "downloading" | "unloading" | "error"
     pub message: String,
     pub vram_allocated_mb: u64,
+    pub model_id: String,
+    pub download_repos: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +32,7 @@ pub struct ModelLifecycleState {
 pub struct DownloadProgressPayload {
     pub repo: String,
     pub repo_index: usize,
+    pub repo_count: usize,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
     pub percent: f64,
@@ -39,30 +44,44 @@ pub struct AppState {
     pub config: Arc<Mutex<ConfigManager>>,
     pub db: Arc<Mutex<Database>>,
     pub worker: Arc<Mutex<Option<Arc<WorkerClient>>>>,
+    pub loaded_model_id: Arc<Mutex<Option<String>>>,
     pub model_state: Arc<Mutex<ModelLifecycleState>>,
     pub last_used: Arc<Mutex<Instant>>,
     pub active_task_id: Arc<Mutex<Option<String>>>,
     pub audio_cancel_tx: Arc<Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>>,
     pub queue_busy: Arc<Mutex<bool>>,
     pub download_active: Arc<Mutex<bool>>,
+    pub active_download_repos: Arc<Mutex<Vec<String>>>,
+    pub model_switch_lock: Arc<Mutex<()>>,
+    pub switching_model: Arc<Mutex<bool>>,
+    pub model_generation: Arc<AtomicU64>,
 }
 
 impl AppState {
     pub fn new(config: ConfigManager, db: Database) -> Self {
+        let initial_model = normalize_model_id(&config.get().model_id);
+        let initial_name = get_model_spec(&initial_model).name;
         Self {
             config: Arc::new(Mutex::new(config)),
             db: Arc::new(Mutex::new(db)),
             worker: Arc::new(Mutex::new(None)),
+            loaded_model_id: Arc::new(Mutex::new(None)),
             model_state: Arc::new(Mutex::new(ModelLifecycleState {
                 status: "idle".to_string(),
-                message: "待机 · 显存已释放".to_string(),
+                message: format!("待机 · {} · 显存已释放", initial_name),
                 vram_allocated_mb: 0,
+                model_id: initial_model,
+                download_repos: Vec::new(),
             })),
             last_used: Arc::new(Mutex::new(Instant::now())),
             active_task_id: Arc::new(Mutex::new(None)),
             audio_cancel_tx: Arc::new(Mutex::new(None)),
             queue_busy: Arc::new(Mutex::new(false)),
             download_active: Arc::new(Mutex::new(false)),
+            active_download_repos: Arc::new(Mutex::new(Vec::new())),
+            model_switch_lock: Arc::new(Mutex::new(())),
+            switching_model: Arc::new(Mutex::new(false)),
+            model_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -85,10 +104,24 @@ impl AppState {
     }
 
     pub async fn emit_model_state(&self, app: &AppHandle, status: &str, message: &str, vram_mb: u64) {
+        let model_id = {
+            let loaded = self.loaded_model_id.lock().await.clone();
+            match loaded {
+                Some(id) if status == "ready" => id,
+                _ => normalize_model_id(&self.config.lock().await.get().model_id),
+            }
+        };
+        let download_repos = if status == "downloading" {
+            self.active_download_repos.lock().await.clone()
+        } else {
+            Vec::new()
+        };
         let state = ModelLifecycleState {
             status: status.to_string(),
             message: message.to_string(),
             vram_allocated_mb: vram_mb,
+            model_id,
+            download_repos,
         };
         *self.model_state.lock().await = state.clone();
         let _ = app.emit("model-state", state);
@@ -104,6 +137,9 @@ impl AppState {
         let active_id = self.active_task_id.lock().await.clone();
         if let Some(tid) = active_id {
             self.abort_active_task(&tid).await;
+            if let Some(w) = self.worker.lock().await.clone() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), w.flush_events()).await;
+            }
             let db = self.db.lock().await;
             if let Ok(Some(task)) = db.get_task(&tid) {
                 if task.state != "cancel" && task.state != "done" {
@@ -114,27 +150,122 @@ impl AppState {
         }
 
         let taken = self.worker.lock().await.take();
+        *self.loaded_model_id.lock().await = None;
         if let Some(worker) = taken {
             worker.shutdown().await;
         }
         *self.download_active.lock().await = false;
+        self.active_download_repos.lock().await.clear();
         self.emit_model_state(app, "idle", reason, 0).await;
     }
 
+    pub async fn switch_model(
+        &self,
+        app: &AppHandle,
+        target_model_id: String,
+        pause_download: bool,
+        auto_load_if_idle: bool,
+    ) -> Result<(), String> {
+        let target_id = normalize_model_id(&target_model_id);
+        let spec = get_model_spec(&target_id);
+
+        let _guard = self.model_switch_lock.lock().await;
+        *self.switching_model.lock().await = true;
+        self.model_generation.fetch_add(1, Ordering::SeqCst);
+
+        let result: Result<(), String> = async {
+            let was_downloading = *self.download_active.lock().await;
+            if was_downloading {
+                if !pause_download {
+                    return Err("正在下载模型，请先暂停下载后再切换。".to_string());
+                }
+                self.pause_model_download(app).await;
+            }
+
+            let prev_status = self.model_state.lock().await.status.clone();
+            let was_loaded = matches!(prev_status.as_str(), "ready" | "loading");
+
+            // Pause any active task and flush completed batches before terminating old worker
+            let active_id = self.active_task_id.lock().await.clone();
+            if let Some(tid) = active_id {
+                self.abort_active_task(&tid).await;
+                if let Some(w) = self.worker.lock().await.clone() {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), w.flush_events()).await;
+                }
+                let db = self.db.lock().await;
+                if let Ok(Some(task)) = db.get_task(&tid) {
+                    if !matches!(task.state.as_str(), "cancel" | "done") {
+                        let _ = db.update_task_state(&tid, "paused", None, None);
+                        let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                    }
+                }
+            }
+
+            // Wait briefly for queue runner loop to exit so it doesn't grab a waiting task mid-switch
+            let wait_start = Instant::now();
+            while *self.queue_busy.lock().await && wait_start.elapsed() < Duration::from_secs(4) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // Tear down old worker completely to guarantee single-model VRAM isolation
+            if let Some(old_worker) = self.worker.lock().await.take() {
+                self.emit_model_state(app, "unloading", "正在释放旧模型显存…", 0).await;
+                old_worker.shutdown().await;
+            }
+            *self.loaded_model_id.lock().await = None;
+
+            // Persist new modelId in config.json
+            let saved = {
+                let mut cm = self.config.lock().await;
+                let mut next = cm.get();
+                next.model_id = target_id.clone();
+                cm.save(next)?
+            };
+            let _ = app.emit("config-updated", saved.clone());
+
+            let ready = !saved.models_dir.is_empty() && check_models_ready(&saved.models_dir, &target_id);
+            if (was_loaded || auto_load_if_idle) && ready {
+                self.ensure_models_loaded(app).await.map(|_| ())
+            } else {
+                let msg = format!("待机 · {} · 显存已释放", spec.name);
+                self.emit_model_state(app, "idle", &msg, 0).await;
+                Ok(())
+            }
+        }
+        .await;
+
+        *self.switching_model.lock().await = false;
+        result
+    }
+
     pub async fn ensure_models_loaded(&self, app: &AppHandle) -> Result<Arc<WorkerClient>, String> {
+        let cfg = {
+            let mut cm = self.config.lock().await;
+            cm.reload_if_changed(false).config
+        };
+        let target_id = normalize_model_id(&cfg.model_id);
+        let spec = get_model_spec(&target_id);
+
         {
             let guard = self.worker.lock().await;
+            let loaded_id = self.loaded_model_id.lock().await.clone();
             if let Some(w) = guard.as_ref() {
-                if w.is_alive().await && self.model_state.lock().await.status == "ready" {
+                if w.is_alive().await
+                    && self.model_state.lock().await.status == "ready"
+                    && loaded_id.as_deref() == Some(target_id.as_str())
+                {
                     return Ok(Arc::clone(w));
                 }
             }
         }
 
-        let cfg = {
-            let mut cm = self.config.lock().await;
-            cm.reload_if_changed(false).config
-        };
+        // If another model is loaded in the existing worker, shut it down cleanly first
+        if let Some(old) = self.worker.lock().await.take() {
+            *self.loaded_model_id.lock().await = None;
+            old.shutdown().await;
+        }
+
+        let gen = self.model_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
             .await
@@ -144,26 +275,28 @@ impl AppState {
             return Err("环境体检未全部通过，请先修复缺失依赖。".to_string());
         }
         if !report.models.ready {
-            return Err("模型权重尚未就绪，请先下载或选择已有模型目录。".to_string());
+            return Err(format!("{} 权重尚未就绪，请先下载或选择已有模型目录。", spec.name));
         }
         let Some(python_exe) = report.tools.python_path.clone() else {
             return Err("未找到可用的 Python 解释器。".to_string());
         };
         let Some(asr_dir) = report.models.asr_dir.clone() else {
-            return Err("未找到 Fun-ASR-Nano-2512 模型目录。".to_string());
+            return Err(format!("未找到 {} 模型目录。", spec.name));
         };
         let Some(vad_dir) = report.models.vad_dir.clone() else {
             return Err("未找到 fsmn-vad 模型目录。".to_string());
         };
 
-        self.emit_model_state(app, "loading", "正在加载模型…", 0).await;
+        self.emit_model_state(app, "loading", &format!("正在加载 {}…", spec.name), 0).await;
 
         let script = WorkerClient::locate_worker_script(app)?;
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let worker = match WorkerClient::spawn(&python_exe, &script, event_tx).await {
             Ok(w) => Arc::new(w),
             Err(err) => {
-                self.emit_model_state(app, "error", &err, 0).await;
+                if self.model_generation.load(Ordering::SeqCst) == gen {
+                    self.emit_model_state(app, "error", &err, 0).await;
+                }
                 return Err(err);
             }
         };
@@ -177,8 +310,15 @@ impl AppState {
         {
             worker.shutdown().await;
             let msg = format!("Worker 握手失败：{}", err.message);
-            self.emit_model_state(app, "error", &msg, 0).await;
+            if self.model_generation.load(Ordering::SeqCst) == gen {
+                self.emit_model_state(app, "error", &msg, 0).await;
+            }
             return Err(msg);
+        }
+
+        if self.model_generation.load(Ordering::SeqCst) != gen {
+            worker.shutdown().await;
+            return Err("模型切换已取消旧的加载请求。".to_string());
         }
 
         // Load models
@@ -188,11 +328,17 @@ impl AppState {
                 json!({
                     "asr_repo_dir": asr_dir,
                     "vad_repo_dir": vad_dir,
+                    "model_id": target_id,
                     "device": "cuda:0"
                 }),
                 Duration::from_secs(180),
             )
             .await;
+
+        if self.model_generation.load(Ordering::SeqCst) != gen {
+            worker.shutdown().await;
+            return Err("模型切换已取消旧的加载请求。".to_string());
+        }
 
         match load_res {
             Ok(val) => {
@@ -201,8 +347,9 @@ impl AppState {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 *self.worker.lock().await = Some(Arc::clone(&worker));
+                *self.loaded_model_id.lock().await = Some(target_id.clone());
                 self.touch_last_used().await;
-                self.emit_model_state(app, "ready", "Fun-ASR-Nano-2512 就绪 · CUDA", vram_mb)
+                self.emit_model_state(app, "ready", &format!("{} 就绪 · CUDA", spec.name), vram_mb)
                     .await;
                 Ok(worker)
             }
@@ -215,10 +362,57 @@ impl AppState {
         }
     }
 
-    pub async fn start_model_download(&self, app: &AppHandle, target_dir: String) -> Result<(), String> {
+    pub async fn start_model_download(
+        &self,
+        app: &AppHandle,
+        target_dir: String,
+        model_ids: Vec<String>,
+    ) -> Result<(), String> {
         let dir = target_dir.trim().to_string();
         if dir.is_empty() {
             return Err("请先选择模型保存目录。".to_string());
+        }
+
+        let mut picked_ids: Vec<String> = Vec::new();
+        for raw in model_ids {
+            let norm = normalize_model_id(&raw);
+            if !picked_ids.contains(&norm) {
+                picked_ids.push(norm);
+            }
+        }
+        if picked_ids.is_empty() {
+            return Err("请至少选择一个识别模型。".to_string());
+        }
+
+        let base = PathBuf::from(&dir);
+        let mut repos: Vec<String> = Vec::new();
+        for id in &picked_ids {
+            if find_model_dir(&base, id).is_none() {
+                let spec = get_model_spec(id);
+                repos.push(spec.repo_id.to_string());
+            }
+        }
+        if find_vad_dir(&base).is_none() {
+            repos.push(VAD_REPO_ID.to_string());
+        }
+
+        // If all requested models are already complete in target_dir, just save modelsDir and finish
+        if repos.is_empty() {
+            let next_cfg = {
+                let mut cm = self.config.lock().await;
+                let mut next = cm.get();
+                next.models_dir = dir.clone();
+                if find_model_dir(&base, &next.model_id).is_none() {
+                    next.model_id = picked_ids[0].clone();
+                }
+                cm.save(next)?
+            };
+            let _ = app.emit("config-updated", next_cfg);
+            let _ = app.emit(
+                "download-finished",
+                json!({ "ok": true, "modelsDir": dir, "downloadedModelIds": picked_ids }),
+            );
+            return Ok(());
         }
 
         // Stop existing worker if running to avoid concurrent downloads
@@ -248,41 +442,53 @@ impl AppState {
 
         *self.worker.lock().await = Some(Arc::clone(&worker));
         *self.download_active.lock().await = true;
+        *self.active_download_repos.lock().await = repos.clone();
         self.emit_model_state(app, "downloading", "正在下载模型权重…", 0).await;
 
         let app_clone = app.clone();
         let target_clone = dir.clone();
+        let picked_clone = picked_ids.clone();
         tauri::async_runtime::spawn(async move {
             let res = worker
                 .call(
                     "download_models",
                     json!({
                         "models_dir": target_clone,
-                        "repos": [ASR_REPO_ID, VAD_REPO_ID]
+                        "repos": repos
                     }),
                 )
                 .await;
 
             let state = app_clone.state::<AppState>();
+            let was_active = *state.download_active.lock().await;
             *state.download_active.lock().await = false;
+            state.active_download_repos.lock().await.clear();
 
             match res {
                 Ok(_) => {
-                    // Save chosen modelsDir into config.json
-                    {
+                    let saved_cfg = {
                         let mut cm = state.config.lock().await;
                         let mut next = cm.get();
                         next.models_dir = target_clone.clone();
-                        let _ = cm.save(next.clone());
-                        let _ = app_clone.emit("config-updated", next);
-                    }
+                        let base = PathBuf::from(&target_clone);
+                        if find_model_dir(&base, &next.model_id).is_none() {
+                            next.model_id = picked_clone[0].clone();
+                        }
+                        let saved = cm.save(next.clone()).unwrap_or(next);
+                        saved
+                    };
+                    let _ = app_clone.emit("config-updated", saved_cfg.clone());
                     let _ = app_clone.emit(
                         "download-finished",
-                        json!({ "ok": true, "modelsDir": target_clone }),
+                        json!({
+                            "ok": true,
+                            "modelsDir": target_clone,
+                            "downloadedModelIds": picked_clone
+                        }),
                     );
                 }
                 Err(err) => {
-                    let cancelled = err.code == "CANCELLED";
+                    let cancelled = err.code == "CANCELLED" || !was_active;
                     let _ = app_clone.emit(
                         "download-finished",
                         json!({
@@ -298,8 +504,10 @@ impl AppState {
             if let Some(w) = state.worker.lock().await.take() {
                 w.shutdown().await;
             }
+            let cur_model = normalize_model_id(&state.config.lock().await.get().model_id);
+            let cur_name = get_model_spec(&cur_model).name;
             state
-                .emit_model_state(&app_clone, "idle", "待机 · 显存已释放", 0)
+                .emit_model_state(&app_clone, "idle", &format!("待机 · {} · 显存已释放", cur_name), 0)
                 .await;
         });
 
@@ -308,11 +516,12 @@ impl AppState {
 
     pub async fn pause_model_download(&self, app: &AppHandle) {
         if *self.download_active.lock().await {
+            *self.download_active.lock().await = false;
+            self.active_download_repos.lock().await.clear();
             if let Some(w) = self.worker.lock().await.take() {
                 let _ = w.call("cancel", json!({})).await;
                 w.shutdown().await;
             }
-            *self.download_active.lock().await = false;
             self.emit_model_state(app, "idle", "下载已暂停", 0).await;
         }
     }
@@ -416,10 +625,13 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                 }
                 "download_progress" => {
                     let repo = ev.data.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let repo_index = if repo == VAD_REPO_ID { 1 } else { 0 };
+                    let repos = state.active_download_repos.lock().await.clone();
+                    let repo_index = repos.iter().position(|r| r == &repo).unwrap_or(0);
+                    let repo_count = repos.len().max(1);
                     let payload = DownloadProgressPayload {
                         repo,
                         repo_index,
+                        repo_count,
                         downloaded_bytes: ev.data.get("downloaded_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
                         total_bytes: ev.data.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
                         percent: ev.data.get("percent").and_then(|v| v.as_f64()).unwrap_or(0.0),
@@ -430,10 +642,13 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                 }
                 "download_done" => {
                     let repo = ev.data.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let repo_index = if repo == VAD_REPO_ID { 1 } else { 0 };
+                    let repos = state.active_download_repos.lock().await.clone();
+                    let repo_index = repos.iter().position(|r| r == &repo).unwrap_or(0);
+                    let repo_count = repos.len().max(1);
                     let payload = DownloadProgressPayload {
                         repo,
                         repo_index,
+                        repo_count,
                         downloaded_bytes: 0,
                         total_bytes: 0,
                         percent: 100.0,
@@ -460,7 +675,7 @@ pub fn trigger_queue_runner(app: AppHandle) {
         }
 
         loop {
-            if *state.download_active.lock().await {
+            if *state.download_active.lock().await || *state.switching_model.lock().await {
                 break;
             }
             let next_task = {
@@ -705,20 +920,40 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         return Ok(());
     }
 
+    // Re-read config for latest active model before Stage 3
+    let active_cfg = {
+        let mut cm = state.config.lock().await;
+        cm.reload_if_changed(false).config
+    };
+    let active_model_id = normalize_model_id(&active_cfg.model_id);
+    let active_spec = get_model_spec(&active_model_id);
+
     // Resume from next missing segment index
     let start_index = {
         let db = state.db.lock().await;
-        db.get_last_segment_info(&task_id)
+        let idx = db
+            .get_last_segment_info(&task_id)
             .ok()
             .flatten()
-            .map(|(idx, _, _, _)| (idx + 1) as usize)
-            .unwrap_or(0)
+            .map(|(i, _, _, _)| (i + 1) as usize)
+            .unwrap_or(0);
+        if idx == 0 {
+            let _ = db.update_task_model_id(&task_id, &active_model_id);
+            let _ = app.emit(
+                "task-updated",
+                json!({ "taskId": task_id, "modelId": active_model_id }),
+            );
+        }
+        idx
     };
 
-    let hotwords = task
-        .hotwords
-        .clone()
-        .unwrap_or_else(|| cfg.global_hotword_list());
+    let hotwords: Vec<String> = if active_spec.supports_hotwords {
+        task.hotwords
+            .clone()
+            .unwrap_or_else(|| active_cfg.global_hotword_list())
+    } else {
+        Vec::new()
+    };
 
     // Stage 3: Batched streaming ASR
     let asr_res = worker
@@ -729,8 +964,8 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
                 "wav_path": wav_path.to_string_lossy().to_string(),
                 "segments": segments,
                 "start_index": start_index,
-                "batch_size": cfg.batch_size(),
-                "language": "中文",
+                "batch_size": active_cfg.batch_size_for_model(&active_model_id),
+                "language": active_spec.default_language,
                 "itn": true,
                 "hotwords": hotwords
             }),
@@ -910,6 +1145,6 @@ pub fn make_task_id() -> String {
     format!("t_{}_{}", ts, &short[..6])
 }
 
-pub fn check_models_ready(models_dir: &str) -> bool {
-    check_models(models_dir).0.ready
+pub fn check_models_ready(models_dir: &str, model_id: &str) -> bool {
+    check_models(models_dir, model_id).0.ready
 }

@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub load_policy: String,              // "auto" | "lazy"
     pub idle_unload_minutes: Option<u32>, // 5 | 10 | 30 | null
     pub batch_profile: String,            // "eco" | "balanced" | "fast"
+    pub model_id: String,                 // "fun-asr-nano" | "sensevoice-small"
     pub global_hotwords: String,
     pub filler_on: bool,
     pub filler_tiers: FillerTiers,
@@ -51,6 +52,7 @@ impl Default for AppConfig {
             load_policy: "lazy".to_string(),
             idle_unload_minutes: Some(10),
             batch_profile: "balanced".to_string(),
+            model_id: crate::models::MODEL_FUN_ASR_NANO.to_string(),
             global_hotwords: String::new(),
             filler_on: true,
             filler_tiers: FillerTiers::default(),
@@ -70,12 +72,8 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn batch_size(&self) -> usize {
-        match self.batch_profile.as_str() {
-            "eco" => 1,
-            "fast" => 8,
-            _ => 4,
-        }
+    pub fn batch_size_for_model(&self, model_id: &str) -> usize {
+        crate::models::batch_size_for(model_id, &self.batch_profile)
     }
 
     pub fn global_hotword_list(&self) -> Vec<String> {
@@ -92,6 +90,7 @@ impl AppConfig {
         if !matches!(self.batch_profile.as_str(), "eco" | "balanced" | "fast") {
             self.batch_profile = "balanced".to_string();
         }
+        self.model_id = crate::models::normalize_model_id(&self.model_id);
         if !matches!(self.save_mode.as_str(), "source" | "custom") {
             self.save_mode = "source".to_string();
         }

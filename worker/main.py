@@ -36,7 +36,7 @@ from asr_runner import AsrRunner
 from downloader import download_repos
 from vad_runner import VadRunner
 
-WORKER_VERSION = "0.1.0"
+WORKER_VERSION = "0.2.0"
 
 _WRITE_LOCK = threading.Lock()
 _CANCEL_TASKS: set[str] = set()
@@ -120,10 +120,11 @@ def _classify_exception(exc: BaseException) -> tuple[str, str]:
 def _handle_load_models(req_id: str, params: dict[str, Any]) -> None:
     asr_repo_dir = str(params.get("asr_repo_dir", "")).strip()
     vad_repo_dir = str(params.get("vad_repo_dir", "")).strip()
+    model_id = str(params.get("model_id", "fun-asr-nano")).strip() or "fun-asr-nano"
     device = str(params.get("device", "cuda:0")).strip() or "cuda:0"
 
     if not asr_repo_dir or not os.path.isdir(asr_repo_dir):
-        send_err(req_id, "MODEL_NOT_FOUND", "Fun-ASR-Nano-2512 模型目录不存在", asr_repo_dir)
+        send_err(req_id, "MODEL_NOT_FOUND", f"识别模型目录不存在：{model_id}", asr_repo_dir)
         return
     if not vad_repo_dir or not os.path.isdir(vad_repo_dir):
         send_err(req_id, "MODEL_NOT_FOUND", "fsmn-vad 模型目录不存在", vad_repo_dir)
@@ -137,7 +138,7 @@ def _handle_load_models(req_id: str, params: dict[str, Any]) -> None:
             return
 
         _VAD.load(vad_repo_dir, device=device)
-        _ASR.load(asr_repo_dir, device=device)
+        _ASR.load(asr_repo_dir, device=device, model_id=model_id)
 
         vram_mb = 0
         if device.startswith("cuda") and torch.cuda.is_available():
@@ -149,6 +150,7 @@ def _handle_load_models(req_id: str, params: dict[str, Any]) -> None:
                 "vram_allocated_mb": vram_mb,
                 "asr_loaded": _ASR.is_loaded,
                 "vad_loaded": _VAD.is_loaded,
+                "model_id": _ASR.model_id,
                 "device": device,
             },
         )
@@ -316,6 +318,7 @@ def _stdin_loop() -> None:
                         "python": sys.version.split()[0],
                         "asr_loaded": _ASR.is_loaded,
                         "vad_loaded": _VAD.is_loaded,
+                        "model_id": _ASR.model_id,
                     },
                 )
             elif method == "cancel":

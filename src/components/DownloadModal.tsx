@@ -1,16 +1,17 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { BRAND } from '../constants/brand';
-import type { DownloadProgressPayload, PreflightReport } from '../types/ipc';
+import { MODEL_LIST, VAD_REPO_ID, getModelSpec } from '../constants/models';
+import type { DownloadProgressPayload, ModelId, PreflightReport } from '../types/ipc';
 import { formatBytes } from '../utils/format';
 import { Icon } from './Icons';
 
 interface DownloadModalProps {
   report: PreflightReport | null;
   initialDir: string;
+  initialTargetModelId: ModelId | null;
   downloading: boolean;
-  progress: [DownloadProgressPayload | null, DownloadProgressPayload | null];
-  onStartDownload: (dir: string) => void;
+  progress: Record<string, DownloadProgressPayload>;
+  onStartDownload: (dir: string, modelIds: ModelId[]) => void;
   onPauseDownload: () => void;
   onUseCache: (dir: string) => void;
   onOpenHealth: () => void;
@@ -20,6 +21,7 @@ interface DownloadModalProps {
 export const DownloadModal: React.FC<DownloadModalProps> = ({
   report,
   initialDir,
+  initialTargetModelId,
   downloading,
   progress,
   onStartDownload,
@@ -30,10 +32,46 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
 }) => {
   const [targetDir, setTargetDir] = useState(initialDir);
   const [errorMsg, setErrorMsg] = useState('');
+  const [picked, setPicked] = useState<Record<ModelId, boolean>>(() => {
+    if (initialTargetModelId) {
+      return {
+        'fun-asr-nano': initialTargetModelId === 'fun-asr-nano',
+        'sensevoice-small': initialTargetModelId === 'sensevoice-small',
+      };
+    }
+    return {
+      'fun-asr-nano': true,
+      'sensevoice-small': false,
+    };
+  });
 
-  const allDone =
-    (report?.models.ready && !downloading) ||
-    (progress[0]?.status === 'done' && progress[1]?.status === 'done');
+  const isSingleAddOn = Boolean(initialTargetModelId && report?.models.vadReady);
+  const targetSpec = initialTargetModelId ? getModelSpec(initialTargetModelId) : null;
+
+  const isRepoAlreadyReady = (repoId: string) => {
+    if (repoId === VAD_REPO_ID) return Boolean(report?.models.vadReady);
+    const entry = report?.models.availableModels?.find((m) => m.repoId === repoId);
+    return Boolean(entry?.ready);
+  };
+
+  const selectedIds = useMemo(
+    () => MODEL_LIST.filter((m) => picked[m.id]).map((m) => m.id),
+    [picked],
+  );
+
+  const allSelectedDone = useMemo(() => {
+    if (downloading) return false;
+    if (isSingleAddOn && targetSpec) {
+      return isRepoAlreadyReady(targetSpec.repoId) || progress[targetSpec.repoId]?.status === 'done';
+    }
+    if (!selectedIds.length) return false;
+    const vadOk = isRepoAlreadyReady(VAD_REPO_ID) || progress[VAD_REPO_ID]?.status === 'done';
+    const asrOk = selectedIds.every((id) => {
+      const repo = getModelSpec(id).repoId;
+      return isRepoAlreadyReady(repo) || progress[repo]?.status === 'done';
+    });
+    return vadOk && asrOk;
+  }, [downloading, isSingleAddOn, targetSpec, selectedIds, report, progress]);
 
   const handleBrowse = async () => {
     const selected = await open({ directory: true, multiple: false, title: '选择模型保存目录' });
@@ -48,24 +86,54 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
       onPauseDownload();
       return;
     }
+    if (selectedIds.length === 0) {
+      setErrorMsg('请至少选择一个识别模型');
+      return;
+    }
     if (!targetDir.trim()) {
       setErrorMsg('请先选择模型保存目录');
       return;
     }
     setErrorMsg('');
-    onStartDownload(targetDir.trim());
+    onStartDownload(targetDir.trim(), selectedIds);
   };
 
-  const models = [
-    { name: BRAND.asrRepo, desc: '中英混合语音识别（主模型，内置标点）', p: progress[0] },
-    { name: BRAND.vadRepo, desc: '语音活动检测与切片（fsmn-vad）', p: progress[1] },
-  ];
+  const renderProgressText = (repoId: string, selected: boolean) => {
+    if (isRepoAlreadyReady(repoId)) return { text: '已就绪 · 共用', cls: 'good' };
+    if (!selected) return { text: '未选择', cls: 'muted' };
+    const p = progress[repoId];
+    if (p?.status === 'done') return { text: '已完成', cls: 'good' };
+    if (p?.status === 'downloading') {
+      const pct = Math.round(p.percent ?? 0);
+      return {
+        text:
+          p.totalBytes > 0
+            ? `${formatBytes(p.downloadedBytes)} / ${formatBytes(p.totalBytes)} · ${pct}%`
+            : `已下载 ${formatBytes(p.downloadedBytes)}`,
+        cls: 'blue',
+      };
+    }
+    return { text: downloading ? '准备中…' : '等待下载', cls: 'blue' };
+  };
+
+  const renderProgressPct = (repoId: string) => {
+    if (isRepoAlreadyReady(repoId) || progress[repoId]?.status === 'done') return 100;
+    return Math.round(progress[repoId]?.percent ?? 0);
+  };
+
+  const visibleModels = isSingleAddOn && targetSpec ? [targetSpec] : MODEL_LIST;
 
   return (
     <div className="backdrop" onClick={onClose}>
       <div className="dialog-card" onClick={(e) => e.stopPropagation()}>
         <div className="row spaced dialog-top">
-          <h2>{allDone ? '模型已就绪' : '首次模型下载'}</h2>
+          <h2>
+            {allSelectedDone
+              ? '模型下载完成'
+              : isSingleAddOn && targetSpec
+                ? `下载模型 · ${targetSpec.name}`
+                : '首次模型下载'}
+          </h2>
           <button type="button" className="ico" aria-label="关闭" onClick={onClose}>
             <Icon name="close" />
           </button>
@@ -82,10 +150,10 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
             </button>
           </div>
 
-          {!allDone && report?.models.detectedCacheDir && (
+          {!allSelectedDone && !isSingleAddOn && report?.models.detectedCacheDir && (
             <div className="notice" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
               <div className="od-field grow">
-                <b>检测到本机已有完整 ModelScope 缓存</b>
+                <b>检测到本机已有 ModelScope 模型缓存</b>
                 <small style={{ color: 'inherit', opacity: 0.85 }}>
                   {report.models.detectedCacheDir}
                 </small>
@@ -101,32 +169,50 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
           )}
 
           <div className="od-stack" style={{ gap: 4 }}>
-            <b>{allDone ? '两项模型均已准备完毕' : '从魔搭社区（ModelScope）下载模型'}</b>
-            <small>模型权重单独保存在您选择的目录中，下载完成后可完全离线转录。</small>
+            <b>{allSelectedDone ? '所选模型均已就绪' : '从 ModelScope 下载模型'}</b>
+            <small>
+              {isSingleAddOn
+                ? '共用 fsmn-vad，无需重复下载。'
+                : '默认选择精准模型，也可切换极速模型或同时下载。'}
+            </small>
           </div>
 
           <div className="checks">
-            {models.map((m) => {
-              const pct = allDone ? 100 : Math.round(m.p?.percent ?? 0);
-              const statusText = allDone
-                ? '已完成'
-                : m.p?.status === 'done'
-                  ? '已完成'
-                  : m.p?.status === 'downloading'
-                    ? m.p.totalBytes > 0
-                      ? `${formatBytes(m.p.downloadedBytes)} / ${formatBytes(m.p.totalBytes)} · ${pct}%`
-                      : `已下载 ${formatBytes(m.p.downloadedBytes)}`
-                    : downloading
-                      ? '准备中…'
-                      : '等待下载';
+            {visibleModels.map((m) => {
+              const checked = isSingleAddOn ? true : Boolean(picked[m.id]);
+              const disabled = downloading || isSingleAddOn || isRepoAlreadyReady(m.repoId);
+              const status = renderProgressText(m.repoId, checked);
+              const pct = renderProgressPct(m.repoId);
               return (
-                <div key={m.name} className="od-stack download-row">
+                <div key={m.id} className="od-stack download-row">
                   <div className="spaced">
-                    <div className="od-field">
-                      <b>{m.name}</b>
-                      <small>{m.desc}</small>
-                    </div>
-                    <span className="blue small">{statusText}</span>
+                    {isSingleAddOn ? (
+                      <div className="od-field grow">
+                        <b>{m.name}</b>
+                        <small>
+                          {m.desc} · {m.sizeLabel}
+                        </small>
+                      </div>
+                    ) : (
+                      <label className={`dl-check-row${disabled ? ' disabled' : ''}`}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={disabled}
+                          onChange={(e) => {
+                            setPicked((prev) => ({ ...prev, [m.id]: e.target.checked }));
+                            setErrorMsg('');
+                          }}
+                        />
+                        <div className="od-field">
+                          <b>{m.name}</b>
+                          <small>
+                            {m.desc} · {m.sizeLabel}
+                          </small>
+                        </div>
+                      </label>
+                    )}
+                    <span className={`${status.cls} small`}>{status.text}</span>
                   </div>
                   <div className="track">
                     <span style={{ transform: `scaleX(${pct / 100})` }} />
@@ -134,6 +220,22 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                 </div>
               );
             })}
+
+            <div className="od-stack download-row">
+              <div className="spaced">
+                <div className="od-field grow">
+                  <b>fsmn-vad</b>
+                  <small>必需 · 共用语音活动检测与切片模型</small>
+                </div>
+                {(() => {
+                  const st = renderProgressText(VAD_REPO_ID, true);
+                  return <span className={`${st.cls} small`}>{st.text}</span>;
+                })()}
+              </div>
+              <div className="track">
+                <span style={{ transform: `scaleX(${renderProgressPct(VAD_REPO_ID) / 100})` }} />
+              </div>
+            </div>
           </div>
 
           <label className="od-field" style={{ gap: 6 }}>
@@ -143,19 +245,27 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                 type="text"
                 className="grow"
                 value={targetDir}
-                disabled={downloading}
+                disabled={downloading || isSingleAddOn}
                 placeholder="未配置，请点击右侧选择目录"
                 onChange={(e) => {
                   setTargetDir(e.target.value);
                   setErrorMsg('');
                 }}
               />
-              <button type="button" className="outline" disabled={downloading} onClick={handleBrowse}>
+              <button
+                type="button"
+                className="outline"
+                disabled={downloading || isSingleAddOn}
+                onClick={handleBrowse}
+              >
                 <Icon name="folder" />
                 选择目录
               </button>
             </div>
             {errorMsg && <small className="bad">{errorMsg}</small>}
+            {downloading && !errorMsg && (
+              <small className="muted">关闭弹窗后下载将在后台继续。</small>
+            )}
           </label>
         </div>
 
@@ -163,7 +273,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
           <button type="button" className="outline" onClick={onClose}>
             关闭
           </button>
-          {allDone ? (
+          {allSelectedDone ? (
             <button type="button" className="primary" onClick={onClose}>
               <Icon name="check" />
               返回工作台

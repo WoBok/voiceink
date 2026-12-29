@@ -1,7 +1,7 @@
 [package]
 name = "voiceink"
-version = "0.1.0"
-description = "声印 / VoiceInk — Windows 11 local video-to-text desktop app powered by Fun-ASR-Nano-2512"
+version = "0.2.0"
+description = "声印 / VoiceInk — Windows 11 local video-to-text desktop app powered by Fun-ASR-Nano-2512 and SenseVoiceSmall"
 edition = "2021"
 
 [lib]

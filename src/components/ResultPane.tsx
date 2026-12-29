@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
-import type { AppConfig, ExportFormat, SegmentRecord, TaskRecord } from '../types/ipc';
+import { getModelSpec } from '../constants/models';
+import type { AppConfig, ExportFormat, ModelId, SegmentRecord, TaskRecord } from '../types/ipc';
 import { copyText } from '../utils/clipboard';
 import {
   cleanSentence,
@@ -25,6 +26,7 @@ interface ResultPaneProps {
   onDelete: (task: TaskRecord) => void;
   onPrioritize: (task: TaskRecord) => void;
   onRerunWithHotwords: (task: TaskRecord, hotwords: string[]) => void;
+  onSwitchModel: (modelId: ModelId) => void;
   onExport: (task: TaskRecord, format: ExportFormat, targetPath: string) => void;
   onToast: (msg: string) => void;
 }
@@ -54,6 +56,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   onDelete,
   onPrioritize,
   onRerunWithHotwords,
+  onSwitchModel,
   onExport,
   onToast,
 }) => {
@@ -332,7 +335,9 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
           <i className="divider" />
           <span className="row"><Icon name="type" />{charCount.toLocaleString()} 字</span>
           <i className="divider" />
-          <span className="row"><Icon name="lang" />中英混合</span>
+          <span className="row"><Icon name="lang" />{getModelSpec(task.modelId || config.modelId).langs}</span>
+          <i className="divider" />
+          <span className="row"><Icon name="chip" />{getModelSpec(task.modelId || config.modelId).name}</span>
         </div>
       </header>
 
@@ -872,76 +877,95 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
         </div>
       )}
 
-      {hotOpen && (
-        <div
-          className="popup hotbox"
-          style={{ left: hotOpen.x, top: hotOpen.y }}
-        >
-          <div className="spaced">
-            <strong>任务热词</strong>
-            <button type="button" className="ico" style={{ minHeight: 24, width: 24 }} onClick={() => setHotOpen(null)}>
-              <Icon name="close" />
-            </button>
-          </div>
-          <div className="tokens">
-            {hotDraft.length === 0 ? (
-              <small>尚未添加热词</small>
-            ) : (
-              hotDraft.map((w, i) => (
-                <span key={`${w}-${i}`} className="token">
-                  {w}
-                  <button
-                    type="button"
-                    aria-label={`移除 ${w}`}
-                    onClick={() => {
-                      const next = hotDraft.filter((_, idx) => idx !== i);
-                      void persistHotwords(next);
-                    }}
-                  >
-                    <Icon name="close" />
-                  </button>
-                </span>
-              ))
-            )}
-          </div>
-          <label className="od-stack small">
-            添加热词
-            <div className="row">
-              <input
-                type="text"
-                className="grow"
-                value={newWord}
-                onChange={(e) => setNewWord(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    addDraftWords();
-                  }
-                }}
-                placeholder="输入词语，回车添加"
-              />
-              <button type="button" className="outline" onClick={addDraftWords}>
-                <Icon name="plus" />
-                添加
+      {hotOpen && (() => {
+        const curModelSpec = getModelSpec(config.modelId);
+        return (
+          <div
+            className="popup hotbox"
+            style={{ left: hotOpen.x, top: hotOpen.y }}
+          >
+            <div className="spaced">
+              <strong>任务热词</strong>
+              <button type="button" className="ico" style={{ minHeight: 24, width: 24 }} onClick={() => setHotOpen(null)}>
+                <Icon name="close" />
               </button>
             </div>
-          </label>
-          <small>重跑会新建任务并优先复用音频/VAD 缓存，保留原有结果。</small>
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              const merged = Array.from(new Set([...hotDraft, ...wordsFromText(newWord)]));
-              setHotOpen(null);
-              void persistHotwords(merged);
-              onRerunWithHotwords(task, merged);
-            }}
-          >
-            <Icon name="redo" />
-            应用热词重跑
-          </button>
-        </div>
-      )}
+            {!curModelSpec.supportsHotwords && (
+              <div className="hot-warn">
+                <span>当前模型 {curModelSpec.name} 不支持热词</span>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => {
+                    setHotOpen(null);
+                    onSwitchModel('fun-asr-nano');
+                  }}
+                >
+                  切换至精准模型
+                </button>
+              </div>
+            )}
+            <div className="tokens">
+              {hotDraft.length === 0 ? (
+                <small>尚未添加热词</small>
+              ) : (
+                hotDraft.map((w, i) => (
+                  <span key={`${w}-${i}`} className="token">
+                    {w}
+                    <button
+                      type="button"
+                      aria-label={`移除 ${w}`}
+                      onClick={() => {
+                        const next = hotDraft.filter((_, idx) => idx !== i);
+                        void persistHotwords(next);
+                      }}
+                    >
+                      <Icon name="close" />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+            <label className="od-stack small">
+              添加热词
+              <div className="row">
+                <input
+                  type="text"
+                  className="grow"
+                  value={newWord}
+                  onChange={(e) => setNewWord(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      addDraftWords();
+                    }
+                  }}
+                  placeholder="输入词语，回车添加"
+                />
+                <button type="button" className="outline" onClick={addDraftWords}>
+                  <Icon name="plus" />
+                  添加
+                </button>
+              </div>
+            </label>
+            <small>重跑会新建任务并优先复用音频/VAD 缓存，保留原有结果。</small>
+            <button
+              type="button"
+              className="primary"
+              disabled={!curModelSpec.supportsHotwords}
+              onClick={() => {
+                const merged = Array.from(new Set([...hotDraft, ...wordsFromText(newWord)]));
+                setHotOpen(null);
+                void persistHotwords(merged);
+                onRerunWithHotwords(task, merged);
+              }}
+            >
+              <Icon name="redo" />
+              应用热词重跑
+            </button>
+          </div>
+        );
+      })()}
 
       {exportOpen && (
         <div

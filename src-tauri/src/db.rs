@@ -29,6 +29,7 @@ pub struct TaskRecord {
     pub total_segments: i64,
     pub done_segments: i64,
     pub elapsed_ms: i64,
+    pub model_id: String,
     pub hotwords: Option<Vec<String>>,
     pub waveform: Vec<f32>,
     pub saved_paths: Vec<String>,
@@ -77,6 +78,7 @@ impl Database {
               total_segments   INTEGER NOT NULL DEFAULT 0,
               done_segments    INTEGER NOT NULL DEFAULT 0,
               elapsed_ms       INTEGER NOT NULL DEFAULT 0,
+              model_id         TEXT NOT NULL DEFAULT 'fun-asr-nano',
               hotwords_json    TEXT,
               waveform_json    TEXT,
               saved_paths_json TEXT NOT NULL DEFAULT '[]',
@@ -112,6 +114,26 @@ impl Database {
         )
         .map_err(|e| format!("初始化数据库结构失败: {}", e))?;
 
+        // Smooth schema migration for existing v0.1.0 databases missing tasks.model_id
+        let has_model_col: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(tasks)")
+                .map_err(|e| e.to_string())?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "model_id")
+        };
+        if !has_model_col {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN model_id TEXT NOT NULL DEFAULT 'fun-asr-nano'",
+                [],
+            )
+            .map_err(|e| format!("迁移数据库 model_id 列失败: {}", e))?;
+        }
+
         // Mark any previously interrupted active tasks as paused and unarchive any non-done tasks on restart
         let now = now_ms();
         let _ = conn.execute(
@@ -142,10 +164,10 @@ impl Database {
                 "INSERT INTO tasks (
                     id, parent_task_id, file_name, source_path, source_dir,
                     file_size_bytes, duration_ms, state, error_code, error_message,
-                    total_segments, done_segments, elapsed_ms, hotwords_json,
+                    total_segments, done_segments, elapsed_ms, model_id, hotwords_json,
                     waveform_json, saved_paths_json, cache_dir, is_archived,
                     sort_order, created_at, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
                 params![
                     task.id,
                     task.parent_task_id,
@@ -160,6 +182,7 @@ impl Database {
                     task.total_segments,
                     task.done_segments,
                     task.elapsed_ms,
+                    crate::models::normalize_model_id(&task.model_id),
                     hotwords_json,
                     waveform_json,
                     saved_json,
@@ -186,7 +209,8 @@ impl Database {
                             t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
                             t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
                             t.created_at, t.updated_at,
-                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0)
+                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0),
+                            t.model_id
                      FROM tasks t
                      WHERE t.is_archived = ?1
                      ORDER BY t.sort_order DESC, t.created_at DESC",
@@ -200,7 +224,8 @@ impl Database {
                             t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
                             t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
                             t.created_at, t.updated_at,
-                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s2.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s2 WHERE s2.task_id = t.id), 0)
+                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s2.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s2 WHERE s2.task_id = t.id), 0),
+                            t.model_id
                      FROM tasks t
                      LEFT JOIN segments s ON s.task_id = t.id
                      WHERE t.is_archived = ?1
@@ -214,6 +239,7 @@ impl Database {
             let hotwords_json: Option<String> = row.get(13)?;
             let waveform_json: Option<String> = row.get(14)?;
             let saved_json: String = row.get(15)?;
+            let model_raw: String = row.get(21)?;
             Ok(TaskRecord {
                 id: row.get(0)?,
                 parent_task_id: row.get(1)?,
@@ -228,6 +254,7 @@ impl Database {
                 total_segments: row.get(10)?,
                 done_segments: row.get(11)?,
                 elapsed_ms: row.get(12)?,
+                model_id: crate::models::normalize_model_id(&model_raw),
                 hotwords: hotwords_json.and_then(|s| serde_json::from_str(&s).ok()),
                 waveform: waveform_json
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -266,7 +293,8 @@ impl Database {
                         t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
                         t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
                         t.created_at, t.updated_at,
-                        COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0)
+                        COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0),
+                        t.model_id
                  FROM tasks t
                  WHERE t.id = ?1",
                 params![task_id],
@@ -274,6 +302,7 @@ impl Database {
                     let hotwords_json: Option<String> = row.get(13)?;
                     let waveform_json: Option<String> = row.get(14)?;
                     let saved_json: String = row.get(15)?;
+                    let model_raw: String = row.get(21)?;
                     Ok(TaskRecord {
                         id: row.get(0)?,
                         parent_task_id: row.get(1)?,
@@ -288,6 +317,7 @@ impl Database {
                         total_segments: row.get(10)?,
                         done_segments: row.get(11)?,
                         elapsed_ms: row.get(12)?,
+                        model_id: crate::models::normalize_model_id(&model_raw),
                         hotwords: hotwords_json.and_then(|s| serde_json::from_str(&s).ok()),
                         waveform: waveform_json
                             .and_then(|s| serde_json::from_str(&s).ok())
@@ -552,6 +582,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_task_model_id(&self, task_id: &str, model_id: &str) -> Result<(), String> {
+        let norm = crate::models::normalize_model_id(model_id);
+        self.conn
+            .execute(
+                "UPDATE tasks SET model_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![norm, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn move_task_to_top(&self, task_id: &str) -> Result<(), String> {
         let max_order: i64 = self
             .conn
@@ -577,20 +618,33 @@ impl Database {
         Ok(())
     }
 
-    pub fn reset_task_for_restart(&mut self, task_id: &str) -> Result<(), String> {
+    pub fn reset_task_for_restart(&mut self, task_id: &str, new_model_id: Option<&str>) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", params![task_id])
             .map_err(|e| e.to_string())?;
         let _ = tx.execute("DELETE FROM segments_fts WHERE task_id = ?1", params![task_id]);
-        tx.execute(
-            "UPDATE tasks
-             SET state = 'wait', error_code = NULL, error_message = NULL,
-                 done_segments = 0, elapsed_ms = 0, saved_paths_json = '[]',
-                 is_archived = 0, updated_at = ?1
-             WHERE id = ?2",
-            params![now_ms(), task_id],
-        )
-        .map_err(|e| e.to_string())?;
+        if let Some(mid) = new_model_id {
+            let norm = crate::models::normalize_model_id(mid);
+            tx.execute(
+                "UPDATE tasks
+                 SET state = 'wait', error_code = NULL, error_message = NULL,
+                     done_segments = 0, elapsed_ms = 0, saved_paths_json = '[]',
+                     model_id = ?1, is_archived = 0, updated_at = ?2
+                 WHERE id = ?3",
+                params![norm, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "UPDATE tasks
+                 SET state = 'wait', error_code = NULL, error_message = NULL,
+                     done_segments = 0, elapsed_ms = 0, saved_paths_json = '[]',
+                     is_archived = 0, updated_at = ?1
+                 WHERE id = ?2",
+                params![now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -737,6 +791,7 @@ mod tests {
             total_segments: 2,
             done_segments: 2,
             elapsed_ms: 1200,
+            model_id: "fun-asr-nano".into(),
             hotwords: None,
             waveform: vec![0.2, 0.8],
             saved_paths: vec![],
@@ -812,6 +867,7 @@ mod tests {
             total_segments: 3,
             done_segments: 1,
             elapsed_ms: 500,
+            model_id: "fun-asr-nano".into(),
             hotwords: Some(vec!["VoiceInk".into()]),
             waveform: vec![0.1, 0.5, 0.9],
             saved_paths: vec![r"D:\Videos\clip.txt".into()],
@@ -837,11 +893,12 @@ mod tests {
         )
         .unwrap();
 
-        db.reset_task_for_restart("r1").unwrap();
+        db.reset_task_for_restart("r1", Some("sensevoice-small")).unwrap();
         let detail = db.get_task_detail("r1").unwrap().unwrap();
         assert_eq!(detail.task.state, "wait");
         assert_eq!(detail.task.done_segments, 0);
         assert_eq!(detail.task.elapsed_ms, 0);
+        assert_eq!(detail.task.model_id, "sensevoice-small");
         assert_eq!(detail.task.error_code, None);
         assert_eq!(detail.task.error_message, None);
         assert!(detail.task.saved_paths.is_empty());
@@ -877,6 +934,7 @@ mod tests {
                 total_segments: 0,
                 done_segments: 0,
                 elapsed_ms: 0,
+                model_id: "fun-asr-nano".into(),
                 hotwords: None,
                 waveform: vec![],
                 saved_paths: vec![],
@@ -921,6 +979,7 @@ mod tests {
                 total_segments: 10,
                 done_segments: 0,
                 elapsed_ms: 0,
+                model_id: "fun-asr-nano".into(),
                 hotwords: None,
                 waveform: vec![],
                 saved_paths: vec![],
@@ -951,6 +1010,52 @@ mod tests {
         let done = db.get_task("real_done").unwrap().unwrap();
         assert_eq!(done.state, "done");
         assert!(done.is_archived);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_tasks_table_adding_model_id() {
+        let dir = std::env::temp_dir().join(format!("voiceink_migrate_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    parent_task_id TEXT,
+                    file_name TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    source_dir TEXT NOT NULL,
+                    file_size_bytes INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    error_code TEXT,
+                    error_message TEXT,
+                    total_segments INTEGER NOT NULL DEFAULT 0,
+                    done_segments INTEGER NOT NULL DEFAULT 0,
+                    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                    hotwords_json TEXT,
+                    waveform_json TEXT,
+                    saved_paths_json TEXT NOT NULL DEFAULT '[]',
+                    cache_dir TEXT,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO tasks (id, file_name, source_path, source_dir, file_size_bytes, duration_ms, state, is_archived, created_at, updated_at)
+                VALUES ('old1', 'legacy.mp4', 'D:\\legacy.mp4', 'D:\\', 100, 1000, 'done', 1, 100, 100);"
+            ).unwrap();
+        }
+
+        let db = Database::open(&db_file).unwrap();
+        let t = db.get_task("old1").unwrap().unwrap();
+        assert_eq!(t.model_id, "fun-asr-nano");
+        db.update_task_model_id("old1", "sensevoice-small").unwrap();
+        assert_eq!(db.get_task("old1").unwrap().unwrap().model_id, "sensevoice-small");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

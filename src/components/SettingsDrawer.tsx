@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
+import { MODEL_LIST, getModelSpec } from '../constants/models';
 import type {
   AppConfig,
   BatchProfile,
   CloseBehavior,
   ExportFormat,
   LoadPolicy,
+  ModelId,
   PreflightReport,
   SaveMode,
   ThemeMode,
@@ -18,6 +20,7 @@ interface SettingsDrawerProps {
   preflight: PreflightReport | null;
   checking: boolean;
   onSave: (next: AppConfig) => Promise<void>;
+  onDownloadModel: (modelId: ModelId) => void;
   onRedetect: () => void;
   onCancel: () => void;
 }
@@ -27,6 +30,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   preflight,
   checking,
   onSave,
+  onDownloadModel,
   onRedetect,
   onCancel,
 }) => {
@@ -106,12 +110,16 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     }
   };
 
+  const draftModelSpec = getModelSpec(draft.modelId);
+  const isModelReady = (id: string) =>
+    Boolean(preflight?.models.availableModels?.find((m) => m.id === id)?.ready);
+
   const pyHint = draft.pythonPath.trim()
     ? { cls: 'muted', text: `当前手动指定：${draft.pythonPath.trim()}` }
     : preflight?.tools.pythonPath
       ? {
           cls: 'good',
-          text: `已自动识别：${preflight.tools.pythonPath}${preflight.tools.pythonIsGlobal ? '（全局环境）' : ''}`,
+          text: `已自动识别：${preflight.tools.pythonPath}${preflight.tools.pythonIsGlobal ? ' · 全局 Python' : ''}`,
         }
       : { cls: 'muted', text: '未检测到，请在环境体检中修复或手动指定' };
 
@@ -142,6 +150,75 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
         <div className="dialog-body">
           <fieldset>
             <h3>模型与性能</h3>
+            <div className="od-field" style={{ gap: 6 }}>
+              <span>识别模型</span>
+              <div className="model-list">
+                {MODEL_LIST.map((m) => {
+                  const isCur = draft.modelId === m.id;
+                  const dl = isModelReady(m.id);
+                  return (
+                    <div
+                      key={m.id}
+                      role="button"
+                      tabIndex={0}
+                      className={`model-card${isCur ? ' active' : ''}`}
+                      aria-pressed={isCur}
+                      onClick={() => {
+                        if (dl) setDraft((prev) => ({ ...prev, modelId: m.id }));
+                        else onDownloadModel(m.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          if (dl) setDraft((prev) => ({ ...prev, modelId: m.id }));
+                          else onDownloadModel(m.id);
+                        }
+                      }}
+                    >
+                      <div className="model-card-body">
+                        <div className="model-card-title">
+                          {m.name}
+                          <span className={`model-tag${m.id === 'sensevoice-small' ? ' fast' : ''}`}>
+                            {m.badge}
+                          </span>
+                        </div>
+                        <div className="model-card-desc">{m.desc}</div>
+                        <div className="model-card-meta">
+                          <span>{m.langs}</span>
+                          <span>·</span>
+                          <span>{m.sizeLabel}</span>
+                        </div>
+                      </div>
+                      <div className="model-card-side">
+                        {dl ? (
+                          isCur ? (
+                            <span className="current-label">
+                              <Icon name="check" />
+                              已选
+                            </span>
+                          ) : (
+                            <span>已下载</span>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            className="outline dl-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDownloadModel(m.id);
+                            }}
+                          >
+                            <Icon name="download" />
+                            下载
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <label className="od-row">
               <span className="grow">模型加载策略</span>
               <select
@@ -196,6 +273,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
           <fieldset>
             <h3>全局热词</h3>
+            {!draftModelSpec.supportsHotwords && (
+              <div className="hot-warn">
+                <span>当前所选模型 {draftModelSpec.name} 不支持热词，全局热词仅对精准模型生效</span>
+              </div>
+            )}
             <label className="od-field" style={{ gap: 6 }}>
               <span>默认热词词库</span>
               <small>每行一个，新任务默认使用这份词库。</small>
@@ -447,7 +529,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   type="text"
                   className="grow small"
                   value={draft.pythonPath}
-                  placeholder="自动识别（留空）· 或点击右侧手动指定"
+                  placeholder="自动识别，留空即可"
                   onChange={(e) => setDraft({ ...draft, pythonPath: e.target.value })}
                 />
                 {draft.pythonPath && (
@@ -464,7 +546,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   type="button"
                   className="outline ico"
                   title="选择 python.exe"
-                  onClick={() => pickExe('pythonPath', '选择 Python 解释器 (python.exe)')}
+                  onClick={() => pickExe('pythonPath', '选择 Python 解释器')}
                 >
                   <Icon name="folder" />
                 </button>
@@ -479,7 +561,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   type="text"
                   className="grow small"
                   value={draft.ffmpegPath}
-                  placeholder="自动识别（留空）· 或点击右侧手动指定"
+                  placeholder="自动识别，留空即可"
                   onChange={(e) => setDraft({ ...draft, ffmpegPath: e.target.value })}
                 />
                 {draft.ffmpegPath && (
@@ -496,7 +578,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   type="button"
                   className="outline ico"
                   title="选择 ffmpeg.exe"
-                  onClick={() => pickExe('ffmpegPath', '选择 FFmpeg (ffmpeg.exe)')}
+                  onClick={() => pickExe('ffmpegPath', '选择 FFmpeg 程序')}
                 >
                   <Icon name="folder" />
                 </button>

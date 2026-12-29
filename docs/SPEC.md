@@ -1,6 +1,6 @@
 # 声印 / VoiceInk — 设计与技术规格文档
 
-> **文档状态**：v1.3（已补充队列管理、暂停/取消闭环、自动归档、并发竞态修复、纯规则口水词过滤、工具栏单行自适应收起、单句边框与搜索换行修复、统一圆角图标与桌面端交互打磨）  
+> **文档状态**：v1.4（已补充双模型切换 `Fun-ASR-Nano-2512` 与 `SenseVoiceSmall`、7 项切换边界策略、SQLite `model_id` 平滑迁移、`sentencepiece` 依赖探测、更新版 Agent 提示词与界面去括号精简）  
 > **目标平台**：Windows 11 x64（不兼容 macOS / Linux 界面规范与进程语义）  
 > **原型参照**：OpenDesign 交互原型定稿  
 > **图标定稿**：[icon.svg](../assets/icon.svg)（编号 `01` · 声波化字）
@@ -586,6 +586,7 @@ nvidia-smi
   "loadPolicy": "lazy",
   "idleUnloadMinutes": 10,
   "batchProfile": "balanced",
+  "modelId": "fun-asr-nano",
   "globalHotwords": "",
   "fillerOn": true,
   "fillerTiers": {

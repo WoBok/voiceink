@@ -5,6 +5,7 @@ import type {
   ExportFormat,
   ModelLifecycleState,
   PreflightReport,
+  ResumeStrategy,
   TaskDetail,
   TaskRecord,
 } from '../types/ipc';
@@ -26,10 +27,12 @@ export const api = {
     invoke<void>('load_model'),
   releaseVram: () =>
     invoke<void>('release_vram'),
-  startModelDownload: (targetDir: string) =>
-    invoke<void>('start_model_download', { targetDir }),
+  startModelDownload: (targetDir: string, modelIds: string[]) =>
+    invoke<void>('start_model_download', { targetDir, modelIds }),
   pauseModelDownload: () =>
     invoke<void>('pause_model_download'),
+  switchModel: (targetModelId: string, pauseDownload = false, autoLoad = false) =>
+    invoke<void>('switch_model', { targetModelId, pauseDownload, autoLoad }),
   listTasks: (archived: boolean, query?: string) =>
     invoke<TaskRecord[]>('list_tasks', { archived, query: query ?? null }),
   getTaskDetail: (taskId: string) =>
@@ -38,6 +41,8 @@ export const api = {
     invoke<TaskRecord[]>('enqueue_paths', { paths }),
   pauseOrResumeTask: (taskId: string) =>
     invoke<string>('pause_or_resume_task', { taskId }),
+  resumeTaskWithStrategy: (taskId: string, strategy: ResumeStrategy) =>
+    invoke<string>('resume_task_with_strategy', { taskId, strategy }),
   requeueTask: (taskId: string) =>
     invoke<{ reusedCache: boolean }>('requeue_task', { taskId }),
   cancelTask: (taskId: string) =>
@@ -56,6 +61,8 @@ export const api = {
     invoke<void>('prioritize_task', { taskId }),
   rerunWithHotwords: (parentTaskId: string, hotwords: string[]) =>
     invoke<TaskRecord>('rerun_with_hotwords', { parentTaskId, hotwords }),
+  rerunWithCurrentModel: (parentTaskId: string) =>
+    invoke<TaskRecord>('rerun_with_current_model', { parentTaskId }),
   archiveTask: (taskId: string, archived: boolean) =>
     invoke<void>('archive_task', { taskId, archived }),
   deleteTask: (taskId: string, removeCache = true) =>

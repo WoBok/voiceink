@@ -81,12 +81,17 @@ class AsrRunner:
         self._model: Any = None
         self._device: str = "cuda:0"
         self._repo_dir: str = ""
+        self._model_id: str = ""
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
 
-    def load(self, asr_repo_dir: str, device: str = "cuda:0") -> None:
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    def load(self, asr_repo_dir: str, device: str = "cuda:0", model_id: str = "fun-asr-nano") -> None:
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
@@ -94,6 +99,18 @@ class AsrRunner:
 
         self._device = device
         self._repo_dir = asr_repo_dir
+        self._model_id = model_id or "fun-asr-nano"
+
+        if self._model_id == "sensevoice-small":
+            # SenseVoiceSmall uses FunASR built-in architecture; load cleanly without remote_code
+            # or hooking torch.nn.init / chdir.
+            self._model = AutoModel(
+                model=asr_repo_dir,
+                trust_remote_code=False,
+                device=device,
+                disable_update=True,
+            )
+            return
 
         model_py = os.path.join(asr_repo_dir, "model.py")
         kwargs: dict[str, Any] = {
@@ -126,33 +143,44 @@ class AsrRunner:
         itn: bool,
         hotwords: list[str],
     ) -> list[str]:
-        kwargs: dict[str, Any] = {
-            "input": chunk_paths,
-            "cache": {},
-            "batch_size": batch_size,
-            "language": language,
-            "itn": itn,
-        }
-        if hotwords:
-            kwargs["hotwords"] = hotwords
+        if self._model_id == "sensevoice-small":
+            # SenseVoiceSmall expects `use_itn` and ISO/auto language codes, and rejects `hotwords`.
+            sv_lang = language if language in ("auto", "zh", "en", "yue", "ja", "ko", "nospeech") else "auto"
+            res = self._model.generate(
+                input=chunk_paths,
+                cache={},
+                batch_size=batch_size,
+                language=sv_lang,
+                use_itn=itn,
+            )
+        else:
+            kwargs: dict[str, Any] = {
+                "input": chunk_paths,
+                "cache": {},
+                "batch_size": batch_size,
+                "language": language,
+                "itn": itn,
+            }
+            if hotwords:
+                kwargs["hotwords"] = hotwords
 
-        try:
-            res = self._model.generate(**kwargs)
-        except TypeError as exc:
-            # Older/variant model.py may reject `hotwords` or `itn` kwargs
-            msg = str(exc)
-            retried = False
-            if "hotwords" in msg and "hotwords" in kwargs:
-                kwargs.pop("hotwords")
-                retried = True
-            if "itn" in msg and "itn" in kwargs:
-                kwargs.pop("itn")
-                retried = True
-            if not retried:
-                raise
-            sys.stderr.write(f"[asr] Retrying generate without unsupported kwarg: {msg}\n")
-            sys.stderr.flush()
-            res = self._model.generate(**kwargs)
+            try:
+                res = self._model.generate(**kwargs)
+            except TypeError as exc:
+                # Older/variant model.py may reject `hotwords` or `itn` kwargs
+                msg = str(exc)
+                retried = False
+                if "hotwords" in msg and "hotwords" in kwargs:
+                    kwargs.pop("hotwords")
+                    retried = True
+                if "itn" in msg and "itn" in kwargs:
+                    kwargs.pop("itn")
+                    retried = True
+                if not retried:
+                    raise
+                sys.stderr.write(f"[asr] Retrying generate without unsupported kwarg: {msg}\n")
+                sys.stderr.flush()
+                res = self._model.generate(**kwargs)
 
         texts: list[str] = []
         if isinstance(res, list):

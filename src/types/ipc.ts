@@ -1,5 +1,7 @@
 export type LoadPolicy = 'auto' | 'lazy';
 export type BatchProfile = 'eco' | 'balanced' | 'fast';
+export type ModelId = 'fun-asr-nano' | 'sensevoice-small';
+export type ResumeStrategy = 'rerun_new' | 'continue_new' | 'switch_back';
 export type SaveMode = 'source' | 'custom';
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type CloseBehavior = 'quit' | 'tray';
@@ -17,6 +19,7 @@ export interface AppConfig {
   loadPolicy: LoadPolicy;
   idleUnloadMinutes: number | null;
   batchProfile: BatchProfile;
+  modelId: ModelId;
   globalHotwords: string;
   fillerOn: boolean;
   fillerTiers: FillerTiers;
@@ -58,12 +61,24 @@ export interface CheckItem {
   code: string;
 }
 
+export interface ModelEntryStatus {
+  id: string;
+  name: string;
+  repoId: string;
+  ready: boolean;
+  dir: string | null;
+}
+
 export interface ModelStatus {
   ready: boolean;
+  anyReady: boolean;
+  activeModelId: string;
   activeDir: string;
   asrDir: string | null;
   vadDir: string | null;
+  vadReady: boolean;
   detectedCacheDir: string | null;
+  availableModels: ModelEntryStatus[];
 }
 
 export interface ResolvedTools {
@@ -92,11 +107,14 @@ export interface ModelLifecycleState {
   status: 'idle' | 'loading' | 'ready' | 'downloading' | 'unloading' | 'error';
   message: string;
   vramAllocatedMb: number;
+  modelId: string;
+  downloadRepos: string[];
 }
 
 export interface DownloadProgressPayload {
   repo: string;
   repoIndex: number;
+  repoCount: number;
   downloadedBytes: number;
   totalBytes: number;
   percent: number;
@@ -127,6 +145,7 @@ export interface TaskRecord {
   totalSegments: number;
   doneSegments: number;
   elapsedMs: number;
+  modelId: string;
   hotwords: string[] | null;
   waveform: number[];
   savedPaths: string[];

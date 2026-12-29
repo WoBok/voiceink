@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getModelSpec, repoDisplayName } from './constants/models';
 import { api } from './services/tauri';
 import type {
   AppConfig,
   DownloadProgressPayload,
   ExportFormat,
   GpuTelemetry,
+  ModelId,
   ModelLifecycleState,
   PreflightReport,
   SegmentRecord,
@@ -21,7 +23,7 @@ import { StatusBar } from './components/StatusBar';
 import { HealthModal } from './components/HealthModal';
 import { DownloadModal } from './components/DownloadModal';
 import { SettingsDrawer } from './components/SettingsDrawer';
-import { ConfirmModal } from './components/ConfirmModal';
+import { ConfirmModal, type ConfirmChoice } from './components/ConfirmModal';
 import { Icon } from './components/Icons';
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -29,6 +31,7 @@ const DEFAULT_CONFIG: AppConfig = {
   loadPolicy: 'lazy',
   idleUnloadMinutes: 10,
   batchProfile: 'balanced',
+  modelId: 'fun-asr-nano',
   globalHotwords: '',
   fillerOn: true,
   fillerTiers: { modal: true, stutter: true, phrase: false },
@@ -61,6 +64,8 @@ export const App: React.FC = () => {
     status: 'idle',
     message: '待机 · 显存已释放',
     vramAllocatedMb: 0,
+    modelId: 'fun-asr-nano',
+    downloadRepos: [],
   });
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [checking, setChecking] = useState(false);
@@ -79,16 +84,15 @@ export const App: React.FC = () => {
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
-    confirmLabel: string;
+    confirmLabel?: string;
     danger?: boolean;
-    onConfirm: () => Promise<void> | void;
+    choices?: ConfirmChoice[];
+    onConfirm?: () => Promise<void> | void;
   } | null>(null);
   const [historyBump, setHistoryBump] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const [dlProgress, setDlProgress] = useState<[DownloadProgressPayload | null, DownloadProgressPayload | null]>([
-    null,
-    null,
-  ]);
+  const [dlTargetModelId, setDlTargetModelId] = useState<ModelId | null>(null);
+  const [dlProgress, setDlProgress] = useState<Record<string, DownloadProgressPayload>>({});
   const [toastMsg, setToastMsg] = useState('');
   const toastTimer = useRef<number | null>(null);
   const bumpTimer = useRef<number | null>(null);
@@ -328,7 +332,7 @@ export const App: React.FC = () => {
           bumpTimer.current = window.setTimeout(() => setHistoryBump(false), 600);
         }
         if (e.payload.noSpeech) {
-          toast('已完成检测（未发现人声），已移入历史记录');
+          toast('已完成检测，未发现人声，已移入历史记录');
         } else if (e.payload.savedPaths && e.payload.savedPaths.length > 0) {
           toast(`转录完成，已自动保存 ${e.payload.savedPaths.length} 个文件并移入历史记录`);
         } else {
@@ -339,25 +343,24 @@ export const App: React.FC = () => {
     unlisteners.push(
       listen<DownloadProgressPayload>('download-progress', (e) => {
         const p = e.payload;
-        setDlProgress((prev) => {
-          const next: [DownloadProgressPayload | null, DownloadProgressPayload | null] = [prev[0], prev[1]];
-          next[p.repoIndex === 1 ? 1 : 0] = p;
-          return next;
-        });
+        setDlProgress((prev) => ({ ...prev, [p.repo]: p }));
       }),
     );
     unlisteners.push(
-      listen<{ ok: boolean; cancelled?: boolean; message?: string }>('download-finished', (e) => {
-        setDownloading(false);
-        if (e.payload.ok) {
-          toast('模型下载完成，已自动保存路径配置');
-          runPreflight(true);
-        } else if (e.payload.cancelled) {
-          toast('模型下载已暂停');
-        } else {
-          toast(`模型下载失败：${e.payload.message ?? '请检查网络'}`);
-        }
-      }),
+      listen<{ ok: boolean; cancelled?: boolean; message?: string; downloadedModelIds?: string[] }>(
+        'download-finished',
+        (e) => {
+          setDownloading(false);
+          if (e.payload.ok) {
+            toast('模型下载完成，已自动保存路径配置');
+            runPreflight(true);
+          } else if (e.payload.cancelled) {
+            toast('模型下载已暂停');
+          } else {
+            toast(`模型下载失败：${e.payload.message ?? '请检查网络'}`);
+          }
+        },
+      ),
     );
     unlisteners.push(
       listen('request-quit-confirm', () => {
@@ -429,12 +432,158 @@ export const App: React.FC = () => {
       return;
     }
     if (!report.models.ready) {
+      setDlTargetModelId(null);
       setModal('download');
       return;
     }
     try {
       await api.loadModel();
-      toast('Fun-ASR-Nano-2512 已加载 · CUDA 就绪');
+      toast(`${getModelSpec(config.modelId).name} 已加载 · CUDA 就绪`);
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const openDownloadForModel = (modelId: ModelId | null) => {
+    setDlTargetModelId(modelId);
+    setModal('download');
+  };
+
+  const isModelReady = (id: ModelId) =>
+    Boolean(preflight?.models.availableModels?.find((m) => m.id === id)?.ready);
+
+  const performSwitchModel = async (targetId: ModelId, pauseDownload: boolean) => {
+    try {
+      await api.switchModel(targetId, pauseDownload, pauseDownload);
+      await refreshLists(historyQuery);
+      const spec = getModelSpec(targetId);
+      toast(pauseDownload ? `已暂停下载并切换至 ${spec.name}` : `已切换至 ${spec.name}`);
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const requestSwitchModel = (targetId: ModelId) => {
+    const spec = getModelSpec(targetId);
+    if (!isModelReady(targetId)) {
+      openDownloadForModel(targetId);
+      return;
+    }
+    if (downloading) {
+      const activeRepos = modelState.downloadRepos;
+      const names = activeRepos.map(repoDisplayName).join('、') || '模型';
+      const pct = activeRepos.length
+        ? Math.round(
+            activeRepos.reduce((acc, r) => acc + (dlProgress[r]?.percent ?? 0), 0) /
+              activeRepos.length,
+          )
+        : 0;
+      setConfirmDialog({
+        title: '暂停模型下载',
+        message: `正在下载 ${names}，当前进度 ${pct}%。切换至 ${spec.name} 将暂停下载，已下载部分支持断点续传。`,
+        confirmLabel: '暂停下载并切换',
+        onConfirm: async () => {
+          setDownloading(false);
+          await performSwitchModel(targetId, true);
+        },
+      });
+      return;
+    }
+    if (targetId === config.modelId) return;
+    const hasRunning = queueTasks.some(
+      (t) => t.state === 'audio' || t.state === 'vad' || t.state === 'asr',
+    );
+    if (hasRunning) {
+      setConfirmDialog({
+        title: '切换识别模型',
+        message: `当前任务正在转录，切换至 ${spec.name} 将暂停该任务并重启推理进程以释放显存。已识别进度将保留，新模型加载完成后保持暂停。`,
+        confirmLabel: '暂停并切换',
+        onConfirm: () => performSwitchModel(targetId, false),
+      });
+      return;
+    }
+    void performSwitchModel(targetId, false);
+  };
+
+  const handlePauseResume = async (t: TaskRecord) => {
+    if (
+      t.state === 'paused' &&
+      t.doneSegments > 0 &&
+      t.modelId &&
+      t.modelId !== config.modelId
+    ) {
+      const orig = getModelSpec(t.modelId);
+      const cur = getModelSpec(config.modelId);
+      setConfirmDialog({
+        title: '模型已变更',
+        message: `该任务已有 ${t.doneSegments} / ${t.totalSegments} 段由 ${orig.name} 识别，当前模型为 ${cur.name}。`,
+        choices: [
+          {
+            label: `用 ${cur.name} 从头重跑`,
+            desc: '复用音频与 VAD 缓存，清空已识别内容，保证全文出自同一模型',
+            primary: true,
+            onClick: async () => {
+              setConfirmDialog(null);
+              try {
+                await api.resumeTaskWithStrategy(t.id, 'rerun_new');
+                setSegments([]);
+                await refreshLists(historyQuery);
+                toast(`已复用缓存，用 ${cur.name} 从头重跑`);
+              } catch (e) {
+                toast(String(e));
+              }
+            },
+          },
+          {
+            label: `用 ${cur.name} 续跑剩余段`,
+            desc: `保留前 ${t.doneSegments} 段结果，使用当前模型识别剩余内容`,
+            onClick: async () => {
+              setConfirmDialog(null);
+              try {
+                await api.resumeTaskWithStrategy(t.id, 'continue_new');
+                await refreshLists(historyQuery);
+                toast(`继续用 ${cur.name} 识别剩余段`);
+              } catch (e) {
+                toast(String(e));
+              }
+            },
+          },
+          {
+            label: `切回 ${orig.name} 继续`,
+            desc: `加载原模型并从第 ${t.doneSegments} 段断点继续`,
+            onClick: async () => {
+              setConfirmDialog(null);
+              if (!isModelReady(orig.id)) {
+                openDownloadForModel(orig.id);
+                return;
+              }
+              try {
+                await api.resumeTaskWithStrategy(t.id, 'switch_back');
+                await refreshLists(historyQuery);
+                toast(`已切回 ${orig.name} 并继续转录`);
+              } catch (e) {
+                toast(String(e));
+              }
+            },
+          },
+        ],
+      });
+      return;
+    }
+
+    try {
+      const next = await api.pauseOrResumeTask(t.id);
+      await refreshLists(historyQuery);
+      toast(next === 'paused' ? '转录已暂停，保留当前进度' : '继续从断点转录');
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const handleRerunWithCurrentModel = async (t: TaskRecord) => {
+    try {
+      await api.rerunWithCurrentModel(t.id);
+      toast(`已复用音频与 VAD 缓存，使用 ${getModelSpec(config.modelId).name} 重新识别`);
     } catch (e) {
       toast(String(e));
     }
@@ -543,7 +692,7 @@ export const App: React.FC = () => {
     ).length;
     setConfirmDialog({
       title: '清空当前队列？',
-      message: `将移除当前队列中的 ${queueTasks.length} 个任务${activeOrWait > 0 ? `（含 ${activeOrWait} 个进行中或排队中任务，会立即中止）` : ''}。已归档到「历史记录」的完成结果与已导出到磁盘的文件不受影响。`,
+      message: `将移除当前队列中的 ${queueTasks.length} 个任务${activeOrWait > 0 ? `，其中 ${activeOrWait} 个进行中或排队中任务将立即中止` : ''}。已归档到「历史记录」的完成结果与已导出到磁盘的文件不受影响。`,
       confirmLabel: '清空队列',
       danger: true,
       onConfirm: async () => {
@@ -603,11 +752,7 @@ export const App: React.FC = () => {
               await refreshLists(historyQuery);
               toast('已置顶任务');
             }}
-            onPauseResume={async (t) => {
-              const next = await api.pauseOrResumeTask(t.id);
-              await refreshLists(historyQuery);
-              toast(next === 'paused' ? '转录已暂停，保留当前进度' : '继续从断点转录');
-            }}
+            onPauseResume={handlePauseResume}
             onRequeue={handleRequeueTask}
             onCancel={async (t) => {
               await api.cancelTask(t.id);
@@ -615,10 +760,15 @@ export const App: React.FC = () => {
               toast('已取消任务，可随时点击「重新开始」');
             }}
             onRerun={async (t) => {
+              if (!getModelSpec(config.modelId).supportsHotwords) {
+                toast(`当前模型 ${getModelSpec(config.modelId).name} 不支持热词`);
+                return;
+              }
               const words = t.hotwords ?? [];
               await api.rerunWithHotwords(t.id, words);
               toast('已新建热词重跑任务');
             }}
+            onRerunModel={handleRerunWithCurrentModel}
             onOpenFolder={async (t) => {
               try {
                 await api.openPathInShell(t.sourceDir);
@@ -658,11 +808,7 @@ export const App: React.FC = () => {
             setQueueTasks((prev) => prev.map((t) => (t.id === currentTask.id ? { ...t, charCount: newCount } : t)));
             setHistoryTasks((prev) => prev.map((t) => (t.id === currentTask.id ? { ...t, charCount: newCount } : t)));
           }}
-          onPauseResume={async (t) => {
-            const next = await api.pauseOrResumeTask(t.id);
-            await refreshLists(historyQuery);
-            toast(next === 'paused' ? '转录已暂停，保留当前进度' : '继续从断点转录');
-          }}
+          onPauseResume={handlePauseResume}
           onRequeue={handleRequeueTask}
           onCancel={async (t) => {
             await api.cancelTask(t.id);
@@ -676,9 +822,14 @@ export const App: React.FC = () => {
             toast('已置顶任务');
           }}
           onRerunWithHotwords={async (t, words) => {
-            await api.rerunWithHotwords(t.id, words);
-            toast(`已应用 ${words.length} 个热词并新建重跑任务`);
+            try {
+              await api.rerunWithHotwords(t.id, words);
+              toast(`已应用 ${words.length} 个热词并新建重跑任务`);
+            } catch (e) {
+              toast(String(e));
+            }
           }}
+          onSwitchModel={requestSwitchModel}
           onExport={handleExport}
           onToast={toast}
         />
@@ -689,6 +840,10 @@ export const App: React.FC = () => {
         gpu={gpu}
         modelState={modelState}
         preflight={preflight}
+        downloading={downloading}
+        dlProgress={dlProgress}
+        onSwitchModel={requestSwitchModel}
+        onDownloadModel={openDownloadForModel}
         onToggleMemory={handleToggleMemory}
         onOpenHealth={() => {
           setModal('health');
@@ -715,7 +870,7 @@ export const App: React.FC = () => {
               if (r?.allOk) toast(`环境检测完成 · ${r.passed}/${r.total} 全部通过`);
             });
           }}
-          onOpenDownload={() => setModal('download')}
+          onOpenDownload={() => openDownloadForModel(null)}
           onClose={() => setModal('none')}
           onToast={toast}
         />
@@ -725,13 +880,14 @@ export const App: React.FC = () => {
         <DownloadModal
           report={preflight}
           initialDir={config.modelsDir}
+          initialTargetModelId={dlTargetModelId}
           downloading={downloading}
           progress={dlProgress}
-          onStartDownload={async (dir) => {
+          onStartDownload={async (dir, modelIds) => {
             setDownloading(true);
-            setDlProgress([null, null]);
+            setDlProgress({});
             try {
-              await api.startModelDownload(dir);
+              await api.startModelDownload(dir, modelIds);
             } catch (e) {
               setDownloading(false);
               toast(String(e));
@@ -762,10 +918,18 @@ export const App: React.FC = () => {
           preflight={preflight}
           checking={checking}
           onSave={async (next) => {
-            await handleSaveConfig(next);
+            const prevModel = config.modelId;
+            await handleSaveConfig({ ...next, modelId: prevModel });
             setModal('none');
             toast('设置已保存');
-            runPreflight(false);
+            if (next.modelId !== prevModel) {
+              requestSwitchModel(next.modelId);
+            } else {
+              runPreflight(false);
+            }
+          }}
+          onDownloadModel={(modelId) => {
+            openDownloadForModel(modelId);
           }}
           onRedetect={() => {
             runPreflight(true).then((r) => {
@@ -782,10 +946,11 @@ export const App: React.FC = () => {
           message={confirmDialog.message}
           confirmLabel={confirmDialog.confirmLabel}
           danger={confirmDialog.danger}
+          choices={confirmDialog.choices}
           onConfirm={async () => {
             const action = confirmDialog.onConfirm;
             setConfirmDialog(null);
-            await action();
+            if (action) await action();
           }}
           onCancel={() => setConfirmDialog(null)}
         />

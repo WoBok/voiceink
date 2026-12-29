@@ -3,6 +3,7 @@ mod db;
 mod export;
 mod filler;
 mod media;
+mod models;
 mod paths;
 mod preflight;
 mod prompt;
@@ -42,17 +43,29 @@ async fn save_config(
     next: AppConfig,
 ) -> Result<AppConfig, String> {
     let old = state.config.lock().await.get();
+    let target_model = models::normalize_model_id(&next.model_id);
+    let model_changed = old.model_id != target_model;
+    let mut to_save = next;
+    if model_changed {
+        // Defer modelId switch to switch_model() for safe worker teardown/isolation
+        to_save.model_id = old.model_id.clone();
+    }
     let saved = {
         let mut cm = state.config.lock().await;
-        cm.save(next)?
+        cm.save(to_save)?
     };
     let _ = app.emit("config-updated", saved.clone());
+
+    if model_changed {
+        let _ = state.switch_model(&app, target_model, false, saved.load_policy == "auto").await;
+        return Ok(state.config.lock().await.get());
+    }
 
     if old.load_policy != saved.load_policy
         && saved.load_policy == "auto"
         && state.model_state.lock().await.status == "idle"
         && !saved.models_dir.is_empty()
-        && check_models_ready(&saved.models_dir)
+        && check_models_ready(&saved.models_dir, &saved.model_id)
     {
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -127,8 +140,22 @@ async fn start_model_download(
     app: AppHandle,
     state: State<'_, AppState>,
     target_dir: String,
+    model_ids: Vec<String>,
 ) -> Result<(), String> {
-    state.start_model_download(&app, target_dir).await
+    state.start_model_download(&app, target_dir, model_ids).await
+}
+
+#[tauri::command]
+async fn switch_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_model_id: String,
+    pause_download: bool,
+    auto_load: Option<bool>,
+) -> Result<(), String> {
+    state
+        .switch_model(&app, target_model_id, pause_download, auto_load.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -164,7 +191,7 @@ async fn enqueue_paths(
 ) -> Result<Vec<TaskRecord>, String> {
     let media_files = expand_media_paths(&paths);
     if media_files.is_empty() {
-        return Err("未找到支持的音视频文件（支持 MP4/MKV/MOV/AVI/WEBM/M4V/MP3/WAV/M4A/FLAC/AAC/OGG）。".to_string());
+        return Err("未找到支持的音视频文件。".to_string());
     }
 
     let cfg = {
@@ -205,6 +232,7 @@ async fn enqueue_paths(
             total_segments: 0,
             done_segments: 0,
             elapsed_ms: 0,
+            model_id: models::normalize_model_id(&cfg.model_id),
             hotwords: None,
             waveform: Vec::new(),
             saved_paths: Vec::new(),
@@ -266,7 +294,7 @@ async fn pause_or_resume_task(
         Ok("wait".to_string())
     } else if matches!(current_state.as_str(), "cancel" | "error") {
         let mut db = state.db.lock().await;
-        db.reset_task_for_restart(&task_id)?;
+        db.reset_task_for_restart(&task_id, None)?;
         db.move_task_to_top(&task_id)?;
         drop(db);
         let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait" }));
@@ -274,6 +302,54 @@ async fn pause_or_resume_task(
         Ok("wait".to_string())
     } else {
         Ok(current_state)
+    }
+}
+
+#[tauri::command]
+async fn resume_task_with_strategy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    strategy: String,
+) -> Result<String, String> {
+    let task = {
+        let db = state.db.lock().await;
+        db.get_task(&task_id)?
+            .ok_or_else(|| "任务不存在".to_string())?
+    };
+    let active_model_id = models::normalize_model_id(&state.config.lock().await.get().model_id);
+    match strategy.as_str() {
+        "rerun_new" => {
+            let mut db = state.db.lock().await;
+            db.reset_task_for_restart(&task_id, Some(&active_model_id))?;
+            db.move_task_to_top(&task_id)?;
+            drop(db);
+            let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait", "modelId": active_model_id }));
+            trigger_queue_runner(app);
+            Ok("rerun_new".to_string())
+        }
+        "continue_new" => {
+            let db = state.db.lock().await;
+            db.update_task_model_id(&task_id, &active_model_id)?;
+            db.update_task_state(&task_id, "wait", None, None)?;
+            db.move_task_to_top(&task_id)?;
+            drop(db);
+            let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait", "modelId": active_model_id }));
+            trigger_queue_runner(app);
+            Ok("continue_new".to_string())
+        }
+        "switch_back" => {
+            let orig_id = models::normalize_model_id(&task.model_id);
+            state.switch_model(&app, orig_id.clone(), false, true).await?;
+            let db = state.db.lock().await;
+            db.update_task_state(&task_id, "wait", None, None)?;
+            db.move_task_to_top(&task_id)?;
+            drop(db);
+            let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait", "modelId": orig_id }));
+            trigger_queue_runner(app);
+            Ok("switch_back".to_string())
+        }
+        _ => Err("未知的续传策略".to_string()),
     }
 }
 
@@ -296,7 +372,7 @@ async fn requeue_task(
                 p.join("audio.wav").is_file() && p.join("vad.json").is_file()
             })
             .unwrap_or(false);
-        db.reset_task_for_restart(&task_id)?;
+        db.reset_task_for_restart(&task_id, None)?;
         db.move_task_to_top(&task_id)?;
         has_cache
     };
@@ -333,7 +409,7 @@ async fn start_all_queue_tasks(
             db.update_task_state(id, "wait", None, None)?;
         }
         for id in &stopped_ids {
-            db.reset_task_for_restart(id)?;
+            db.reset_task_for_restart(id, None)?;
         }
         paused_ids.len() + stopped_ids.len()
     };
@@ -450,6 +526,12 @@ async fn rerun_with_hotwords(
     parent_task_id: String,
     hotwords: Vec<String>,
 ) -> Result<TaskRecord, String> {
+    let active_model_id = models::normalize_model_id(&state.config.lock().await.get().model_id);
+    let spec = models::get_model_spec(&active_model_id);
+    if !spec.supports_hotwords {
+        return Err(format!("当前模型 {} 不支持热词", spec.name));
+    }
+
     let parent = {
         let db = state.db.lock().await;
         db.get_task(&parent_task_id)?
@@ -481,7 +563,67 @@ async fn rerun_with_hotwords(
         total_segments: 0,
         done_segments: 0,
         elapsed_ms: 0,
+        model_id: active_model_id,
         hotwords: Some(hotwords),
+        waveform: if reuse_cache { parent.waveform } else { Vec::new() },
+        saved_paths: Vec::new(),
+        cache_dir: if reuse_cache { parent.cache_dir } else { None },
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        char_count: 0,
+        vad_segments: None,
+    };
+
+    let db = state.db.lock().await;
+    db.insert_task(&new_task)?;
+    db.move_task_to_top(&new_task.id)?;
+    drop(db);
+
+    let _ = app.emit("tasks-enqueued", vec![new_task.clone()]);
+    trigger_queue_runner(app);
+    Ok(new_task)
+}
+
+#[tauri::command]
+async fn rerun_with_current_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parent_task_id: String,
+) -> Result<TaskRecord, String> {
+    let active_model_id = models::normalize_model_id(&state.config.lock().await.get().model_id);
+    let parent = {
+        let db = state.db.lock().await;
+        db.get_task(&parent_task_id)?
+            .ok_or_else(|| "原任务不存在".to_string())?
+    };
+
+    let reuse_cache = parent
+        .cache_dir
+        .as_ref()
+        .map(|d| {
+            let p = PathBuf::from(d);
+            p.join("audio.wav").is_file() && p.join("vad.json").is_file()
+        })
+        .unwrap_or(false);
+
+    let now = now_ms();
+    let new_task = TaskRecord {
+        id: make_task_id(),
+        parent_task_id: Some(parent.id.clone()),
+        file_name: parent.file_name,
+        source_path: parent.source_path,
+        source_dir: parent.source_dir,
+        file_size_bytes: parent.file_size_bytes,
+        duration_ms: parent.duration_ms,
+        state: "wait".to_string(),
+        error_code: None,
+        error_message: None,
+        total_segments: 0,
+        done_segments: 0,
+        elapsed_ms: 0,
+        model_id: active_model_id,
+        hotwords: None,
         waveform: if reuse_cache { parent.waveform } else { Vec::new() },
         saved_paths: Vec::new(),
         cache_dir: if reuse_cache { parent.cache_dir } else { None },
@@ -781,10 +923,12 @@ pub fn run() {
             release_vram,
             start_model_download,
             pause_model_download,
+            switch_model,
             list_tasks,
             get_task_detail,
             enqueue_paths,
             pause_or_resume_task,
+            resume_task_with_strategy,
             requeue_task,
             cancel_task,
             start_all_queue_tasks,
@@ -794,6 +938,7 @@ pub fn run() {
             clear_history,
             prioritize_task,
             rerun_with_hotwords,
+            rerun_with_current_model,
             archive_task,
             delete_task,
             update_segment_text,

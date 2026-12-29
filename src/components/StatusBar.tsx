@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
+import { MODEL_LIST, getModelSpec, repoDisplayName } from '../constants/models';
 import type {
   AppConfig,
+  DownloadProgressPayload,
   ExportFormat,
   GpuTelemetry,
+  ModelId,
   ModelLifecycleState,
   PreflightReport,
 } from '../types/ipc';
@@ -14,6 +17,10 @@ interface StatusBarProps {
   gpu: GpuTelemetry;
   modelState: ModelLifecycleState;
   preflight: PreflightReport | null;
+  downloading: boolean;
+  dlProgress: Record<string, DownloadProgressPayload>;
+  onSwitchModel: (modelId: ModelId) => void;
+  onDownloadModel: (modelId: ModelId) => void;
   onToggleMemory: () => void;
   onOpenHealth: () => void;
   onSaveConfig: (next: AppConfig) => Promise<void>;
@@ -25,34 +32,49 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   gpu,
   modelState,
   preflight,
+  downloading,
+  dlProgress,
+  onSwitchModel,
+  onDownloadModel,
   onToggleMemory,
   onOpenHealth,
   onSaveConfig,
   onToast,
 }) => {
   const [popPos, setPopPos] = useState<{ right: number; bottom: number } | null>(null);
+  const [modelPopPos, setModelPopPos] = useState<{ left: number; bottom: number } | null>(null);
   const [localSaveMode, setLocalSaveMode] = useState<'source' | 'custom'>(config.saveMode);
   const [localOutputDir, setLocalOutputDir] = useState(config.outputDir);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const modelPopoverRef = useRef<HTMLDivElement>(null);
 
-  // Keep local popover draft in sync whenever config changes externally or popover opens
   useEffect(() => {
     setLocalSaveMode(config.saveMode);
     setLocalOutputDir(config.outputDir);
   }, [config.saveMode, config.outputDir, popPos !== null]);
 
   useEffect(() => {
-    if (!popPos) return;
+    if (!popPos && !modelPopPos) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPopPos(null);
+      if (e.key === 'Escape') {
+        setPopPos(null);
+        setModelPopPos(null);
+      }
     };
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (popoverRef.current?.contains(target) || triggerRef.current?.contains(target)) {
+      if (
+        popoverRef.current?.contains(target) ||
+        triggerRef.current?.contains(target) ||
+        modelPopoverRef.current?.contains(target) ||
+        modelTriggerRef.current?.contains(target)
+      ) {
         return;
       }
       setPopPos(null);
+      setModelPopPos(null);
     };
     window.addEventListener('keydown', onKey);
     window.addEventListener('mousedown', onMouseDown);
@@ -60,13 +82,35 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('mousedown', onMouseDown);
     };
-  }, [popPos]);
+  }, [popPos, modelPopPos]);
 
   const ready = modelState.status === 'ready';
   const loading =
     modelState.status === 'loading' ||
     modelState.status === 'unloading' ||
     modelState.status === 'downloading';
+
+  const activeSpec = getModelSpec(config.modelId);
+  const isModelReady = (id: string) =>
+    Boolean(preflight?.models.availableModels?.find((m) => m.id === id)?.ready);
+  const vadReady = Boolean(preflight?.models.vadReady);
+
+  let statusText = modelState.message;
+  if (downloading) {
+    const activeRepos = modelState.downloadRepos;
+    const names = activeRepos.map(repoDisplayName).join('、') || '模型';
+    const sumPct = activeRepos.length
+      ? Math.round(
+          activeRepos.reduce((acc, r) => acc + (dlProgress[r]?.percent ?? 0), 0) /
+            activeRepos.length,
+        )
+      : 0;
+    statusText = `正在下载 ${names} · ${sumPct}%`;
+  } else if (modelState.status === 'idle') {
+    statusText = `待机 · ${activeSpec.name} · 显存已释放`;
+  } else if (modelState.status === 'ready') {
+    statusText = `${getModelSpec(modelState.modelId || config.modelId).name} 就绪 · CUDA`;
+  }
 
   const usedGb = gpu.available ? gpu.usedMb / 1024 : 0;
   const totalGb = gpu.available ? Math.max(0.1, gpu.totalMb / 1024) : 1;
@@ -78,10 +122,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const envLabel = !preflight
     ? '环境检测中…'
     : preflight.allOk
-      ? preflight.models.ready
-        ? `环境正常 (${preflight.passed}/${preflight.total})`
-        : `环境正常 (${preflight.passed}/${preflight.total}) · 待下载模型`
-      : `环境异常 (${preflight.passed}/${preflight.total}) · 点击修复`;
+      ? preflight.models.ready || preflight.models.anyReady
+        ? `环境正常 ${preflight.passed}/${preflight.total}`
+        : `环境正常 ${preflight.passed}/${preflight.total} · 待下载模型`
+      : `环境异常 ${preflight.passed}/${preflight.total} · 点击修复`;
 
   const locLabel = config.saveMode === 'custom' ? '指定目录' : '原目录';
   const autoLabel = config.autoSave
@@ -118,7 +162,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     if (trimmed) {
       void safeSave({ ...config, saveMode: 'custom', outputDir: trimmed });
     }
-    // When empty, keep tab switched to 'custom' so user can pick a directory without backend rejecting
   };
 
   const commitOutputDir = () => {
@@ -145,10 +188,30 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   return (
     <>
       <footer className="row statusbar">
-        <span className="row">
-          <i className={`dot${ready ? '' : loading ? ' warn' : modelState.status === 'error' ? ' fail' : ' off'}`} />
-          {modelState.message}
-        </span>
+        <button
+          ref={modelTriggerRef}
+          type="button"
+          className="model-trigger"
+          aria-haspopup="dialog"
+          title="点击切换识别模型"
+          onClick={(e) => {
+            setPopPos(null);
+            const rect = e.currentTarget.getBoundingClientRect();
+            setModelPopPos((prev) =>
+              prev
+                ? null
+                : {
+                    left: Math.max(12, Math.min(rect.left, window.innerWidth - 404)),
+                    bottom: window.innerHeight - rect.top + 8,
+                  },
+            );
+          }}
+        >
+          <i className={`dot${ready ? '' : loading || downloading ? ' warn' : modelState.status === 'error' ? ' fail' : ' off'}`} />
+          <span>{statusText}</span>
+          <Icon name="up" />
+        </button>
+
         <span className="divider" />
         <span className="row">
           <Icon name="chip" />
@@ -195,6 +258,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           type="button"
           className="outline"
           onClick={(e) => {
+            setModelPopPos(null);
             const rect = e.currentTarget.getBoundingClientRect();
             setPopPos((prev) =>
               prev
@@ -211,6 +275,101 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <Icon name="up" />
         </button>
       </footer>
+
+      {modelPopPos && (
+        <div
+          ref={modelPopoverRef}
+          className="popup modelbox"
+          style={{ left: modelPopPos.left, bottom: modelPopPos.bottom }}
+        >
+          <div className="spaced">
+            <strong>切换识别模型</strong>
+            <button
+              type="button"
+              className="ico"
+              style={{ minHeight: 24, width: 24 }}
+              aria-label="关闭"
+              onClick={() => setModelPopPos(null)}
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+
+          <div className="model-list">
+            {MODEL_LIST.map((m) => {
+              const isCur = config.modelId === m.id;
+              const dl = isModelReady(m.id);
+              return (
+                <div
+                  key={m.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`model-card${isCur ? ' active' : ''}`}
+                  aria-pressed={isCur}
+                  onClick={() => {
+                    setModelPopPos(null);
+                    if (dl) onSwitchModel(m.id);
+                    else onDownloadModel(m.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setModelPopPos(null);
+                      if (dl) onSwitchModel(m.id);
+                      else onDownloadModel(m.id);
+                    }
+                  }}
+                >
+                  <div className="model-card-body">
+                    <div className="model-card-title">
+                      {m.name}
+                      <span className={`model-tag${m.id === 'sensevoice-small' ? ' fast' : ''}`}>
+                        {m.badge}
+                      </span>
+                    </div>
+                    <div className="model-card-desc">{m.desc}</div>
+                    <div className="model-card-meta">
+                      <span>{m.langs}</span>
+                      <span>·</span>
+                      <span>{m.sizeLabel}</span>
+                    </div>
+                  </div>
+                  <div className="model-card-side">
+                    {dl ? (
+                      isCur ? (
+                        <span className="current-label">
+                          <Icon name="check" />
+                          当前使用
+                        </span>
+                      ) : (
+                        <span>已下载</span>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        className="outline dl-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setModelPopPos(null);
+                          onDownloadModel(m.id);
+                        }}
+                      >
+                        <Icon name="download" />
+                        下载
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="model-foot">
+            <span>共用切片模型：fsmn-vad</span>
+            <span className={vadReady ? 'good' : 'muted'}>{vadReady ? '已就绪' : '待下载'}</span>
+          </div>
+        </div>
+      )}
 
       {popPos && (
         <div
