@@ -1,0 +1,63 @@
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  AppConfig,
+  ConfigLoadOutcome,
+  ExportFormat,
+  ModelLifecycleState,
+  PreflightReport,
+  TaskDetail,
+  TaskRecord,
+} from '../types/ipc';
+
+export const api = {
+  getConfig: (forceReload = false) =>
+    invoke<ConfigLoadOutcome>('get_config', { forceReload }),
+  saveConfig: (next: AppConfig) =>
+    invoke<AppConfig>('save_config', { next }),
+  getConfigFilePath: () =>
+    invoke<string>('get_config_file_path'),
+  runPreflightCheck: (reloadConfig = true) =>
+    invoke<PreflightReport>('run_preflight_check', { reloadConfig }),
+  useDetectedModelCache: (dir: string) =>
+    invoke<AppConfig>('use_detected_model_cache', { dir }),
+  getModelState: () =>
+    invoke<ModelLifecycleState>('get_model_state'),
+  loadModel: () =>
+    invoke<void>('load_model'),
+  releaseVram: () =>
+    invoke<void>('release_vram'),
+  startModelDownload: (targetDir: string) =>
+    invoke<void>('start_model_download', { targetDir }),
+  pauseModelDownload: () =>
+    invoke<void>('pause_model_download'),
+  listTasks: (archived: boolean, query?: string) =>
+    invoke<TaskRecord[]>('list_tasks', { archived, query: query ?? null }),
+  getTaskDetail: (taskId: string) =>
+    invoke<TaskDetail | null>('get_task_detail', { taskId }),
+  enqueuePaths: (paths: string[]) =>
+    invoke<TaskRecord[]>('enqueue_paths', { paths }),
+  pauseOrResumeTask: (taskId: string) =>
+    invoke<string>('pause_or_resume_task', { taskId }),
+  cancelTask: (taskId: string) =>
+    invoke<void>('cancel_task', { taskId }),
+  prioritizeTask: (taskId: string) =>
+    invoke<void>('prioritize_task', { taskId }),
+  rerunWithHotwords: (parentTaskId: string, hotwords: string[]) =>
+    invoke<TaskRecord>('rerun_with_hotwords', { parentTaskId, hotwords }),
+  archiveTask: (taskId: string, archived: boolean) =>
+    invoke<void>('archive_task', { taskId, archived }),
+  deleteTask: (taskId: string, removeCache = true) =>
+    invoke<void>('delete_task', { taskId, removeCache }),
+  updateSegmentText: (taskId: string, idx: number, newText: string) =>
+    invoke<number>('update_segment_text', { taskId, idx, newText }),
+  getTaskPlainText: (taskId: string) =>
+    invoke<string>('get_task_plain_text', { taskId }),
+  exportTaskToPath: (taskId: string, format: ExportFormat, targetPath: string) =>
+    invoke<string>('export_task_to_path', { taskId, format, targetPath }),
+  openPathInShell: (path: string) =>
+    invoke<void>('open_path_in_shell', { path }),
+  hasActiveWork: () =>
+    invoke<boolean>('has_active_work'),
+  quitApp: () =>
+    invoke<void>('quit_app'),
+};

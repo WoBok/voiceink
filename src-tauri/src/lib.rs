@@ -1,0 +1,614 @@
+mod config;
+mod db;
+mod export;
+mod media;
+mod paths;
+mod preflight;
+mod prompt;
+mod scheduler;
+mod worker;
+
+use config::{AppConfig, ConfigLoadOutcome, ConfigManager};
+use db::{now_ms, Database, TaskDetail, TaskRecord};
+use export::{format_paragraphs, write_export_file};
+use media::{expand_media_paths, probe_media};
+use paths::{cache_dir, config_path, db_path, ensure_dirs};
+use preflight::{resolve_ffmpeg, run_preflight, PreflightReport};
+use scheduler::{
+    check_models_ready, make_task_id, spawn_background_monitors, trigger_queue_runner, AppState,
+    ModelLifecycleState,
+};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
+use tauri_plugin_opener::OpenerExt;
+
+#[tauri::command]
+async fn get_config(state: State<'_, AppState>, force_reload: bool) -> Result<ConfigLoadOutcome, String> {
+    let mut cm = state.config.lock().await;
+    Ok(cm.reload_if_changed(force_reload))
+}
+
+#[tauri::command]
+async fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    next: AppConfig,
+) -> Result<AppConfig, String> {
+    let old = state.config.lock().await.get();
+    let saved = {
+        let mut cm = state.config.lock().await;
+        cm.save(next)?
+    };
+    let _ = app.emit("config-updated", saved.clone());
+
+    if old.load_policy != saved.load_policy
+        && saved.load_policy == "auto"
+        && state.model_state.lock().await.status == "idle"
+        && !saved.models_dir.is_empty()
+        && check_models_ready(&saved.models_dir)
+    {
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            let st = app_clone.state::<AppState>();
+            let _ = st.ensure_models_loaded(&app_clone).await;
+        });
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn run_preflight_check(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    reload_config: bool,
+) -> Result<PreflightReport, String> {
+    let cfg = {
+        let mut cm = state.config.lock().await;
+        let outcome = cm.reload_if_changed(reload_config);
+        if outcome.changed {
+            let _ = app.emit("config-updated", outcome.config.clone());
+        }
+        if let Some(err) = outcome.error {
+            let _ = app.emit("config-error", err);
+        }
+        outcome.config
+    };
+    tokio::task::spawn_blocking(move || run_preflight(&cfg))
+        .await
+        .map_err(|e| format!("环境探测失败: {}", e))
+}
+
+#[tauri::command]
+async fn use_detected_model_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dir: String,
+) -> Result<AppConfig, String> {
+    let trimmed = dir.trim().to_string();
+    if trimmed.is_empty() || !Path::new(&trimmed).is_dir() {
+        return Err("缓存目录不存在。".to_string());
+    }
+    let saved = {
+        let mut cm = state.config.lock().await;
+        let mut next = cm.get();
+        next.models_dir = trimmed;
+        cm.save(next)?
+    };
+    let _ = app.emit("config-updated", saved.clone());
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn get_model_state(state: State<'_, AppState>) -> Result<ModelLifecycleState, String> {
+    Ok(state.model_state.lock().await.clone())
+}
+
+#[tauri::command]
+async fn load_model(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _ = state.ensure_models_loaded(&app).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn release_vram(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.shutdown_worker(&app, "待机 · 显存已释放").await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_dir: String,
+) -> Result<(), String> {
+    state.start_model_download(&app, target_dir).await
+}
+
+#[tauri::command]
+async fn pause_model_download(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.pause_model_download(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_tasks(
+    state: State<'_, AppState>,
+    archived: bool,
+    query: Option<String>,
+) -> Result<Vec<TaskRecord>, String> {
+    let db = state.db.lock().await;
+    db.list_tasks(archived, query.as_deref())
+}
+
+#[tauri::command]
+async fn get_task_detail(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Option<TaskDetail>, String> {
+    let db = state.db.lock().await;
+    db.get_task_detail(&task_id)
+}
+
+#[tauri::command]
+async fn enqueue_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<TaskRecord>, String> {
+    let media_files = expand_media_paths(&paths);
+    if media_files.is_empty() {
+        return Err("未找到支持的音视频文件（支持 MP4/MKV/MOV/AVI/WEBM/M4V/MP3/WAV/M4A/FLAC/AAC/OGG）。".to_string());
+    }
+
+    let cfg = {
+        let mut cm = state.config.lock().await;
+        cm.reload_if_changed(false).config
+    };
+    let (ffmpeg_opt, _) = resolve_ffmpeg(&cfg.ffmpeg_path);
+
+    let mut created = Vec::new();
+    let db = state.db.lock().await;
+    for path in media_files {
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let source_dir = path
+            .parent()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let file_size_bytes = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+        let duration_ms = ffmpeg_opt
+            .as_deref()
+            .and_then(|ff| probe_media(ff, &path).ok())
+            .map(|p| p.duration_ms)
+            .unwrap_or(0);
+        let now = now_ms();
+        let task = TaskRecord {
+            id: make_task_id(),
+            parent_task_id: None,
+            file_name,
+            source_path: path.to_string_lossy().to_string(),
+            source_dir,
+            file_size_bytes,
+            duration_ms,
+            state: "wait".to_string(),
+            error_code: None,
+            error_message: None,
+            total_segments: 0,
+            done_segments: 0,
+            elapsed_ms: 0,
+            hotwords: None,
+            waveform: Vec::new(),
+            saved_paths: Vec::new(),
+            cache_dir: None,
+            is_archived: false,
+            created_at: now,
+            updated_at: now,
+            char_count: 0,
+            vad_segments: None,
+        };
+        db.insert_task(&task)?;
+        created.push(task);
+    }
+    drop(db);
+
+    let _ = app.emit("tasks-enqueued", created.clone());
+    trigger_queue_runner(app);
+    Ok(created)
+}
+
+#[tauri::command]
+async fn pause_or_resume_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<String, String> {
+    let current_state = {
+        let db = state.db.lock().await;
+        db.get_task(&task_id)?
+            .ok_or_else(|| "任务不存在".to_string())?
+            .state
+    };
+
+    if matches!(current_state.as_str(), "audio" | "vad" | "asr") {
+        if let Some(w) = state.worker.lock().await.clone() {
+            let _ = w.call("cancel", json!({ "task_id": task_id })).await;
+        }
+        let db = state.db.lock().await;
+        db.update_task_state(&task_id, "paused", None, None)?;
+        let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "paused" }));
+        Ok("paused".to_string())
+    } else if matches!(current_state.as_str(), "paused" | "error") {
+        let db = state.db.lock().await;
+        db.update_task_state(&task_id, "wait", None, None)?;
+        db.move_task_to_top(&task_id)?;
+        drop(db);
+        let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait" }));
+        trigger_queue_runner(app);
+        Ok("wait".to_string())
+    } else {
+        Ok(current_state)
+    }
+}
+
+#[tauri::command]
+async fn cancel_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    if state.active_task_id.lock().await.as_deref() == Some(task_id.as_str()) {
+        if let Some(w) = state.worker.lock().await.clone() {
+            let _ = w.call("cancel", json!({ "task_id": task_id })).await;
+        }
+    }
+    let db = state.db.lock().await;
+    db.update_task_state(&task_id, "cancel", None, None)?;
+    let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "cancel" }));
+    Ok(())
+}
+
+#[tauri::command]
+async fn prioritize_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    let db = state.db.lock().await;
+    db.move_task_to_top(&task_id)?;
+    let _ = app.emit("task-updated", json!({ "taskId": task_id }));
+    Ok(())
+}
+
+#[tauri::command]
+async fn rerun_with_hotwords(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parent_task_id: String,
+    hotwords: Vec<String>,
+) -> Result<TaskRecord, String> {
+    let parent = {
+        let db = state.db.lock().await;
+        db.get_task(&parent_task_id)?
+            .ok_or_else(|| "原任务不存在".to_string())?
+    };
+
+    // Reuse parent cache if audio.wav + vad.json still exist
+    let reuse_cache = parent
+        .cache_dir
+        .as_ref()
+        .map(|d| {
+            let p = PathBuf::from(d);
+            p.join("audio.wav").is_file() && p.join("vad.json").is_file()
+        })
+        .unwrap_or(false);
+
+    let now = now_ms();
+    let new_task = TaskRecord {
+        id: make_task_id(),
+        parent_task_id: Some(parent.id.clone()),
+        file_name: parent.file_name,
+        source_path: parent.source_path,
+        source_dir: parent.source_dir,
+        file_size_bytes: parent.file_size_bytes,
+        duration_ms: parent.duration_ms,
+        state: "wait".to_string(),
+        error_code: None,
+        error_message: None,
+        total_segments: 0,
+        done_segments: 0,
+        elapsed_ms: 0,
+        hotwords: Some(hotwords),
+        waveform: if reuse_cache { parent.waveform } else { Vec::new() },
+        saved_paths: Vec::new(),
+        cache_dir: if reuse_cache { parent.cache_dir } else { Some(cache_dir().to_string_lossy().to_string()) },
+        is_archived: false,
+        created_at: now,
+        updated_at: now,
+        char_count: 0,
+        vad_segments: None,
+    };
+
+    let db = state.db.lock().await;
+    db.insert_task(&new_task)?;
+    db.move_task_to_top(&new_task.id)?;
+    drop(db);
+
+    let _ = app.emit("tasks-enqueued", vec![new_task.clone()]);
+    trigger_queue_runner(app);
+    Ok(new_task)
+}
+
+#[tauri::command]
+async fn archive_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    archived: bool,
+) -> Result<(), String> {
+    let db = state.db.lock().await;
+    db.set_task_archived(&task_id, archived)?;
+    let _ = app.emit("task-updated", json!({ "taskId": task_id }));
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    remove_cache: bool,
+) -> Result<(), String> {
+    if state.active_task_id.lock().await.as_deref() == Some(task_id.as_str()) {
+        if let Some(w) = state.worker.lock().await.clone() {
+            let _ = w.call("cancel", json!({ "task_id": task_id })).await;
+        }
+    }
+    let cache = {
+        let db = state.db.lock().await;
+        db.delete_task(&task_id)?
+    };
+    if remove_cache {
+        if let Some(dir) = cache {
+            let p = PathBuf::from(&dir);
+            if p.starts_with(cache_dir()) {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+    let _ = app.emit("task-deleted", json!({ "taskId": task_id }));
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_segment_text(
+    state: State<'_, AppState>,
+    task_id: String,
+    idx: i64,
+    new_text: String,
+) -> Result<i64, String> {
+    let db = state.db.lock().await;
+    db.update_segment_text(&task_id, idx, &new_text)
+}
+
+#[tauri::command]
+async fn get_task_plain_text(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<String, String> {
+    let db = state.db.lock().await;
+    let segs = db.get_segments(&task_id)?;
+    Ok(format_paragraphs(&segs))
+}
+
+#[tauri::command]
+async fn export_task_to_path(
+    state: State<'_, AppState>,
+    task_id: String,
+    format: String,
+    target_path: String,
+) -> Result<String, String> {
+    let (file_name, segs) = {
+        let db = state.db.lock().await;
+        let t = db.get_task(&task_id)?.ok_or_else(|| "任务不存在".to_string())?;
+        let s = db.get_segments(&task_id)?;
+        (t.file_name, s)
+    };
+    let path = PathBuf::from(target_path.trim());
+    write_export_file(&path, &file_name, &segs, &format)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn open_path_in_shell(app: AppHandle, path: String) -> Result<(), String> {
+    let p = Path::new(path.trim());
+    if !p.exists() {
+        return Err("目标路径不存在。".to_string());
+    }
+    app.opener()
+        .open_path(p.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("打开目录失败: {}", e))
+}
+
+#[tauri::command]
+async fn has_active_work(state: State<'_, AppState>) -> Result<bool, String> {
+    let busy = *state.queue_busy.lock().await;
+    let dl = *state.download_active.lock().await;
+    Ok(busy || dl)
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.shutdown_worker(&app, "应用正在退出…").await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_config_file_path() -> String {
+    config_path().to_string_lossy().to_string()
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let release = MenuItem::with_id(app, "release", "释放显存", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出并释放显存", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &release, &quit])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("声印 · VoiceInk")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }
+            "release" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_clone.state::<AppState>();
+                    st.shutdown_worker(&app_clone, "待机 · 显存已释放").await;
+                });
+            }
+            "quit" => {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_clone.state::<AppState>();
+                    st.shutdown_worker(&app_clone, "应用正在退出…").await;
+                    app_clone.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = ensure_dirs();
+    let cfg_mgr = ConfigManager::load_or_init(config_path());
+    let db = Database::open(&db_path()).expect("无法初始化 SQLite 数据库");
+    let app_state = AppState::new(cfg_mgr, db);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(app_state)
+        .setup(|app| {
+            let _ = setup_tray(app.handle());
+            spawn_background_monitors(app.handle().clone());
+
+            // Auto preload model if policy == auto and environment + weights are ready
+            let app_clone = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app_clone.state::<AppState>();
+                let cfg = st.config.lock().await.get();
+                if cfg.load_policy == "auto" {
+                    let report = tokio::task::spawn_blocking(move || run_preflight(&cfg))
+                        .await
+                        .ok();
+                    if let Some(r) = report {
+                        if r.all_ok && r.models.ready {
+                            let _ = st.ensure_models_loaded(&app_clone).await;
+                        }
+                    }
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(true) = event {
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app.state::<AppState>();
+                    let outcome = st.config.lock().await.reload_if_changed(false);
+                    if outcome.changed {
+                        let _ = app.emit("config-updated", outcome.config);
+                    }
+                    if let Some(err) = outcome.error {
+                        let _ = app.emit("config-error", err);
+                    }
+                });
+            } else if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle().clone();
+                api.prevent_close();
+                tauri::async_runtime::spawn(async move {
+                    let st = app.state::<AppState>();
+                    let close_behavior = st.config.lock().await.get().close_behavior;
+                    if close_behavior == "tray" {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                    } else {
+                        let busy = *st.queue_busy.lock().await || *st.download_active.lock().await;
+                        if busy {
+                            let _ = app.emit("request-quit-confirm", true);
+                        } else {
+                            st.shutdown_worker(&app, "应用正在退出…").await;
+                            app.exit(0);
+                        }
+                    }
+                });
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            run_preflight_check,
+            use_detected_model_cache,
+            get_model_state,
+            load_model,
+            release_vram,
+            start_model_download,
+            pause_model_download,
+            list_tasks,
+            get_task_detail,
+            enqueue_paths,
+            pause_or_resume_task,
+            cancel_task,
+            prioritize_task,
+            rerun_with_hotwords,
+            archive_task,
+            delete_task,
+            update_segment_text,
+            get_task_plain_text,
+            export_task_to_path,
+            open_path_in_shell,
+            has_active_work,
+            quit_app,
+            get_config_file_path,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running VoiceInk");
+}

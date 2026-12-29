@@ -1,0 +1,703 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentRecord {
+    pub idx: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub paragraph_idx: i64,
+    pub raw_text: String,
+    pub edited_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRecord {
+    pub id: String,
+    pub parent_task_id: Option<String>,
+    pub file_name: String,
+    pub source_path: String,
+    pub source_dir: String,
+    pub file_size_bytes: i64,
+    pub duration_ms: i64,
+    pub state: String,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub total_segments: i64,
+    pub done_segments: i64,
+    pub elapsed_ms: i64,
+    pub hotwords: Option<Vec<String>>,
+    pub waveform: Vec<f32>,
+    pub saved_paths: Vec<String>,
+    pub cache_dir: Option<String>,
+    pub is_archived: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub char_count: i64,
+    pub vad_segments: Option<Vec<[i64; 2]>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetail {
+    pub task: TaskRecord,
+    pub segments: Vec<SegmentRecord>,
+}
+
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败: {}", e))?;
+        }
+        let conn = Connection::open(path).map_err(|e| format!("打开 SQLite 失败: {}", e))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS tasks (
+              id               TEXT PRIMARY KEY,
+              parent_task_id   TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+              file_name        TEXT NOT NULL,
+              source_path      TEXT NOT NULL,
+              source_dir       TEXT NOT NULL,
+              file_size_bytes  INTEGER NOT NULL,
+              duration_ms      INTEGER NOT NULL,
+              state            TEXT NOT NULL CHECK (state IN ('wait','audio','vad','asr','done','paused','cancel','error')),
+              error_code       TEXT,
+              error_message    TEXT,
+              total_segments   INTEGER NOT NULL DEFAULT 0,
+              done_segments    INTEGER NOT NULL DEFAULT 0,
+              elapsed_ms       INTEGER NOT NULL DEFAULT 0,
+              hotwords_json    TEXT,
+              waveform_json    TEXT,
+              saved_paths_json TEXT NOT NULL DEFAULT '[]',
+              cache_dir        TEXT,
+              is_archived      INTEGER NOT NULL DEFAULT 0,
+              sort_order       INTEGER NOT NULL DEFAULT 0,
+              created_at       INTEGER NOT NULL,
+              updated_at       INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS segments (
+              id            INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id       TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+              idx           INTEGER NOT NULL,
+              start_ms      INTEGER NOT NULL,
+              end_ms        INTEGER NOT NULL,
+              paragraph_idx INTEGER NOT NULL DEFAULT 0,
+              raw_text      TEXT NOT NULL,
+              edited_text   TEXT NOT NULL,
+              UNIQUE(task_id, idx)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_archived_created ON tasks(is_archived, sort_order DESC, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_segments_task_idx ON segments(task_id, idx);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+              task_id UNINDEXED,
+              file_name,
+              content,
+              tokenize = 'unicode61'
+            );
+            ",
+        )
+        .map_err(|e| format!("初始化数据库结构失败: {}", e))?;
+
+        // Mark any previously interrupted active tasks as paused on restart
+        let now = now_ms();
+        let _ = conn.execute(
+            "UPDATE tasks SET state = 'paused', updated_at = ?1 WHERE state IN ('audio', 'vad', 'asr')",
+            params![now],
+        );
+
+        Ok(Self { conn })
+    }
+
+    pub fn insert_task(&self, task: &TaskRecord) -> Result<(), String> {
+        let hotwords_json = task
+            .hotwords
+            .as_ref()
+            .map(|h| serde_json::to_string(h).unwrap_or_else(|_| "[]".to_string()));
+        let waveform_json = if task.waveform.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&task.waveform).unwrap_or_else(|_| "[]".to_string()))
+        };
+        let saved_json = serde_json::to_string(&task.saved_paths).unwrap_or_else(|_| "[]".to_string());
+        self.conn
+            .execute(
+                "INSERT INTO tasks (
+                    id, parent_task_id, file_name, source_path, source_dir,
+                    file_size_bytes, duration_ms, state, error_code, error_message,
+                    total_segments, done_segments, elapsed_ms, hotwords_json,
+                    waveform_json, saved_paths_json, cache_dir, is_archived,
+                    sort_order, created_at, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                params![
+                    task.id,
+                    task.parent_task_id,
+                    task.file_name,
+                    task.source_path,
+                    task.source_dir,
+                    task.file_size_bytes,
+                    task.duration_ms,
+                    task.state,
+                    task.error_code,
+                    task.error_message,
+                    task.total_segments,
+                    task.done_segments,
+                    task.elapsed_ms,
+                    hotwords_json,
+                    waveform_json,
+                    saved_json,
+                    task.cache_dir,
+                    if task.is_archived { 1 } else { 0 },
+                    task.created_at,
+                    task.created_at,
+                    task.updated_at,
+                ],
+            )
+            .map_err(|e| format!("插入任务失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn list_tasks(&self, archived: bool, query: Option<&str>) -> Result<Vec<TaskRecord>, String> {
+        let q = query.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let arch_int = if archived { 1 } else { 0 };
+
+        let mut stmt = if q.is_empty() {
+            self.conn
+                .prepare(
+                    "SELECT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
+                            t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
+                            t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
+                            t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
+                            t.created_at, t.updated_at,
+                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0)
+                     FROM tasks t
+                     WHERE t.is_archived = ?1
+                     ORDER BY t.sort_order DESC, t.created_at DESC",
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            self.conn
+                .prepare(
+                    "SELECT DISTINCT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
+                            t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
+                            t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
+                            t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
+                            t.created_at, t.updated_at,
+                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s2.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s2 WHERE s2.task_id = t.id), 0)
+                     FROM tasks t
+                     LEFT JOIN segments s ON s.task_id = t.id
+                     WHERE t.is_archived = ?1
+                       AND (LOWER(t.file_name) LIKE ?2 OR LOWER(s.edited_text) LIKE ?2)
+                     ORDER BY t.sort_order DESC, t.created_at DESC",
+                )
+                .map_err(|e| e.to_string())?
+        };
+
+        let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TaskRecord> {
+            let hotwords_json: Option<String> = row.get(13)?;
+            let waveform_json: Option<String> = row.get(14)?;
+            let saved_json: String = row.get(15)?;
+            Ok(TaskRecord {
+                id: row.get(0)?,
+                parent_task_id: row.get(1)?,
+                file_name: row.get(2)?,
+                source_path: row.get(3)?,
+                source_dir: row.get(4)?,
+                file_size_bytes: row.get(5)?,
+                duration_ms: row.get(6)?,
+                state: row.get(7)?,
+                error_code: row.get(8)?,
+                error_message: row.get(9)?,
+                total_segments: row.get(10)?,
+                done_segments: row.get(11)?,
+                elapsed_ms: row.get(12)?,
+                hotwords: hotwords_json.and_then(|s| serde_json::from_str(&s).ok()),
+                waveform: waveform_json
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default(),
+                saved_paths: serde_json::from_str(&saved_json).unwrap_or_default(),
+                cache_dir: row.get(16)?,
+                is_archived: row.get::<_, i64>(17)? != 0,
+                created_at: row.get(18)?,
+                updated_at: row.get(19)?,
+                char_count: row.get(20)?,
+                vad_segments: None,
+            })
+        };
+
+        let rows = if q.is_empty() {
+            stmt.query_map(params![arch_int], mapper)
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        } else {
+            let like = format!("%{}%", q);
+            stmt.query_map(params![arch_int, like], mapper)
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        Ok(rows)
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, String> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
+                        t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
+                        t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
+                        t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
+                        t.created_at, t.updated_at,
+                        COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0)
+                 FROM tasks t
+                 WHERE t.id = ?1",
+                params![task_id],
+                |row| {
+                    let hotwords_json: Option<String> = row.get(13)?;
+                    let waveform_json: Option<String> = row.get(14)?;
+                    let saved_json: String = row.get(15)?;
+                    Ok(TaskRecord {
+                        id: row.get(0)?,
+                        parent_task_id: row.get(1)?,
+                        file_name: row.get(2)?,
+                        source_path: row.get(3)?,
+                        source_dir: row.get(4)?,
+                        file_size_bytes: row.get(5)?,
+                        duration_ms: row.get(6)?,
+                        state: row.get(7)?,
+                        error_code: row.get(8)?,
+                        error_message: row.get(9)?,
+                        total_segments: row.get(10)?,
+                        done_segments: row.get(11)?,
+                        elapsed_ms: row.get(12)?,
+                        hotwords: hotwords_json.and_then(|s| serde_json::from_str(&s).ok()),
+                        waveform: waveform_json
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default(),
+                        saved_paths: serde_json::from_str(&saved_json).unwrap_or_default(),
+                        cache_dir: row.get(16)?,
+                        is_archived: row.get::<_, i64>(17)? != 0,
+                        created_at: row.get(18)?,
+                        updated_at: row.get(19)?,
+                        char_count: row.get(20)?,
+                        vad_segments: None,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row)
+    }
+
+    pub fn get_task_detail(&self, task_id: &str) -> Result<Option<TaskDetail>, String> {
+        let Some(task) = self.get_task(task_id)? else {
+            return Ok(None);
+        };
+        let segments = self.get_segments(task_id)?;
+        Ok(Some(TaskDetail { task, segments }))
+    }
+
+    pub fn get_segments(&self, task_id: &str) -> Result<Vec<SegmentRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT idx, start_ms, end_ms, paragraph_idx, raw_text, edited_text
+                 FROM segments
+                 WHERE task_id = ?1
+                 ORDER BY idx ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![task_id], |row| {
+                Ok(SegmentRecord {
+                    idx: row.get(0)?,
+                    start_ms: row.get(1)?,
+                    end_ms: row.get(2)?,
+                    paragraph_idx: row.get(3)?,
+                    raw_text: row.get(4)?,
+                    edited_text: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn get_last_segment_info(&self, task_id: &str) -> Result<Option<(i64, i64, i64, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT idx, end_ms, paragraph_idx, edited_text
+                 FROM segments
+                 WHERE task_id = ?1
+                 ORDER BY idx DESC
+                 LIMIT 1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn paragraph_char_len(&self, task_id: &str, paragraph_idx: i64) -> Result<usize, String> {
+        let len: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(edited_text)), 0) FROM segments WHERE task_id = ?1 AND paragraph_idx = ?2",
+                params![task_id, paragraph_idx],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(len as usize)
+    }
+
+    pub fn insert_segments_batch(
+        &mut self,
+        task_id: &str,
+        items: &[SegmentRecord],
+        elapsed_ms: i64,
+    ) -> Result<i64, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO segments (task_id, idx, start_ms, end_ms, paragraph_idx, raw_text, edited_text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(task_id, idx) DO UPDATE SET
+                        start_ms = excluded.start_ms,
+                        end_ms = excluded.end_ms,
+                        paragraph_idx = excluded.paragraph_idx,
+                        raw_text = excluded.raw_text,
+                        edited_text = excluded.edited_text",
+                )
+                .map_err(|e| e.to_string())?;
+            for seg in items {
+                stmt.execute(params![
+                    task_id,
+                    seg.idx,
+                    seg.start_ms,
+                    seg.end_ms,
+                    seg.paragraph_idx,
+                    seg.raw_text,
+                    seg.edited_text,
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let done_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM segments WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE tasks SET done_segments = ?1, elapsed_ms = ?2, updated_at = ?3 WHERE id = ?4",
+            params![done_count, elapsed_ms, now_ms(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.refresh_fts(task_id)?;
+        Ok(done_count)
+    }
+
+    pub fn update_segment_text(
+        &self,
+        task_id: &str,
+        idx: i64,
+        new_text: &str,
+    ) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "UPDATE segments SET edited_text = ?1 WHERE task_id = ?2 AND idx = ?3",
+                params![new_text, task_id, idx],
+            )
+            .map_err(|e| format!("更新单句文本失败: {}", e))?;
+        self.conn
+            .execute(
+                "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+                params![now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        self.refresh_fts(task_id)?;
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(REPLACE(REPLACE(REPLACE(edited_text,' ',''),'\n',''),'\r',''))), 0)
+                 FROM segments WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
+    fn refresh_fts(&self, task_id: &str) -> Result<(), String> {
+        let file_name: Option<String> = self
+            .conn
+            .query_row("SELECT file_name FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(name) = file_name else {
+            return Ok(());
+        };
+        let content: String = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(GROUP_CONCAT(edited_text, ' '), '') FROM (SELECT edited_text FROM segments WHERE task_id = ?1 ORDER BY idx ASC)",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = self
+            .conn
+            .execute("DELETE FROM segments_fts WHERE task_id = ?1", params![task_id]);
+        let _ = self.conn.execute(
+            "INSERT INTO segments_fts (task_id, file_name, content) VALUES (?1, ?2, ?3)",
+            params![task_id, name, content],
+        );
+        Ok(())
+    }
+
+    pub fn update_task_state(
+        &self,
+        task_id: &str,
+        state: &str,
+        error_code: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET state = ?1, error_code = ?2, error_message = ?3, updated_at = ?4 WHERE id = ?5",
+                params![state, error_code, error_message, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_task_waveform_and_cache(
+        &self,
+        task_id: &str,
+        duration_ms: i64,
+        waveform: &[f32],
+        cache_dir: &str,
+    ) -> Result<(), String> {
+        let wf = serde_json::to_string(waveform).unwrap_or_else(|_| "[]".to_string());
+        self.conn
+            .execute(
+                "UPDATE tasks SET duration_ms = ?1, waveform_json = ?2, cache_dir = ?3, updated_at = ?4 WHERE id = ?5",
+                params![duration_ms, wf, cache_dir, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_task_total_segments(&self, task_id: &str, total: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET total_segments = ?1, updated_at = ?2 WHERE id = ?3",
+                params![total, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_task_elapsed(&self, task_id: &str, elapsed_ms: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET elapsed_ms = ?1, updated_at = ?2 WHERE id = ?3",
+                params![elapsed_ms, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_task_saved_paths(&self, task_id: &str, paths: &[String]) -> Result<(), String> {
+        let json = serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string());
+        self.conn
+            .execute(
+                "UPDATE tasks SET saved_paths_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![json, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn move_task_to_top(&self, task_id: &str) -> Result<(), String> {
+        let max_order: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(sort_order), 0) FROM tasks", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let next_order = max_order.max(now_ms()) + 1;
+        self.conn
+            .execute(
+                "UPDATE tasks SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                params![next_order, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_task_archived(&self, task_id: &str, archived: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET is_archived = ?1, updated_at = ?2 WHERE id = ?3",
+                params![if archived { 1 } else { 0 }, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_task(&self, task_id: &str) -> Result<Option<String>, String> {
+        let cache_dir: Option<String> = self
+            .conn
+            .query_row("SELECT cache_dir FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let _ = self
+            .conn
+            .execute("DELETE FROM segments_fts WHERE task_id = ?1", params![task_id]);
+        self.conn
+            .execute("DELETE FROM tasks WHERE id = ?1", params![task_id])
+            .map_err(|e| e.to_string())?;
+        Ok(cache_dir)
+    }
+
+    pub fn next_waiting_task(&self) -> Result<Option<TaskRecord>, String> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tasks WHERE is_archived = 0 AND state = 'wait' ORDER BY sort_order DESC, created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(id) = id {
+            self.get_task(&id)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+pub fn compute_paragraph_idx(
+    prev_end_ms: Option<i64>,
+    prev_para_idx: i64,
+    prev_para_chars: usize,
+    prev_text: &str,
+    curr_start_ms: i64,
+) -> i64 {
+    let Some(prev_end) = prev_end_ms else {
+        return 0;
+    };
+    let gap = curr_start_ms - prev_end;
+    if gap >= 1500 {
+        return prev_para_idx + 1;
+    }
+    let last_char = prev_text.trim_end().chars().last();
+    let is_sentence_end = matches!(last_char, Some('。' | '！' | '？' | '.' | '!' | '?'));
+    if prev_para_chars >= 180 && is_sentence_end {
+        return prev_para_idx + 1;
+    }
+    prev_para_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crud_segment_edit_preserves_raw_and_search() {
+        let dir = std::env::temp_dir().join(format!("voiceink_db_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+        let mut db = Database::open(&db_file).unwrap();
+
+        let task = TaskRecord {
+            id: "t1".into(),
+            parent_task_id: None,
+            file_name: "UE5_demo.mp4".into(),
+            source_path: r"D:\Videos\UE5_demo.mp4".into(),
+            source_dir: r"D:\Videos".into(),
+            file_size_bytes: 1024,
+            duration_ms: 10_000,
+            state: "done".into(),
+            error_code: None,
+            error_message: None,
+            total_segments: 2,
+            done_segments: 2,
+            elapsed_ms: 1200,
+            hotwords: None,
+            waveform: vec![0.2, 0.8],
+            saved_paths: vec![],
+            cache_dir: None,
+            is_archived: true,
+            created_at: 1000,
+            updated_at: 1000,
+            char_count: 0,
+            vad_segments: None,
+        };
+        db.insert_task(&task).unwrap();
+
+        let segs = vec![
+            SegmentRecord {
+                idx: 0,
+                start_ms: 100,
+                end_ms: 2000,
+                paragraph_idx: 0,
+                raw_text: "原始识别文本".into(),
+                edited_text: "原始识别文本".into(),
+            },
+            SegmentRecord {
+                idx: 1,
+                start_ms: 4000,
+                end_ms: 6000,
+                paragraph_idx: 1,
+                raw_text: "Unreal Engine 材质".into(),
+                edited_text: "Unreal Engine 材质".into(),
+            },
+        ];
+        let done = db.insert_segments_batch("t1", &segs, 1200).unwrap();
+        assert_eq!(done, 2);
+
+        db.update_segment_text("t1", 0, "校对后文本").unwrap();
+        let detail = db.get_task_detail("t1").unwrap().unwrap();
+        assert_eq!(detail.segments[0].raw_text, "原始识别文本");
+        assert_eq!(detail.segments[0].edited_text, "校对后文本");
+
+        let hits = db.list_tasks(true, Some("校对后")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "t1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paragraph_grouping_rules() {
+        assert_eq!(compute_paragraph_idx(None, 0, 0, "", 500), 0);
+        assert_eq!(compute_paragraph_idx(Some(1000), 0, 20, "你好。", 2000), 0);
+        assert_eq!(compute_paragraph_idx(Some(1000), 0, 20, "你好。", 2500), 1);
+        assert_eq!(compute_paragraph_idx(Some(1000), 1, 185, "说完这一句。", 1200), 2);
+        assert_eq!(compute_paragraph_idx(Some(1000), 1, 185, "还没说完，", 1200), 1);
+    }
+}
