@@ -562,20 +562,95 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_task(&self, task_id: &str) -> Result<Option<String>, String> {
-        let cache_dir: Option<String> = self
-            .conn
-            .query_row("SELECT cache_dir FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
-            .optional()
-            .map_err(|e| e.to_string())?
-            .flatten();
-        let _ = self
-            .conn
-            .execute("DELETE FROM segments_fts WHERE task_id = ?1", params![task_id]);
-        self.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", params![task_id])
+    pub fn reset_task_for_restart(&mut self, task_id: &str) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM segments WHERE task_id = ?1", params![task_id])
             .map_err(|e| e.to_string())?;
-        Ok(cache_dir)
+        let _ = tx.execute("DELETE FROM segments_fts WHERE task_id = ?1", params![task_id]);
+        tx.execute(
+            "UPDATE tasks
+             SET state = 'wait', error_code = NULL, error_message = NULL,
+                 done_segments = 0, elapsed_ms = 0, saved_paths_json = '[]',
+                 is_archived = 0, updated_at = ?1
+             WHERE id = ?2",
+            params![now_ms(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_queue_task_ids_by_states(&self, states: &[&str]) -> Result<Vec<String>, String> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; states.len()].join(",");
+        let sql = format!(
+            "SELECT id FROM tasks WHERE is_archived = 0 AND state IN ({}) ORDER BY sort_order DESC, created_at DESC",
+            placeholders
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let params_vec: Vec<&dyn rusqlite::ToSql> = states.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(params_vec.as_slice(), |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn list_task_ids_by_archived(&self, archived: bool) -> Result<Vec<String>, String> {
+        let arch_int = if archived { 1 } else { 0 };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM tasks WHERE is_archived = ?1 ORDER BY sort_order DESC, created_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![arch_int], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn delete_tasks_by_ids(&mut self, ids: &[String]) -> Result<Vec<String>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut candidate_caches = std::collections::HashSet::new();
+        for id in ids {
+            let cache: Option<String> = tx
+                .query_row("SELECT cache_dir FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .flatten();
+            if let Some(dir) = cache {
+                if !dir.trim().is_empty() {
+                    candidate_caches.insert(dir);
+                }
+            }
+        }
+        for id in ids {
+            let _ = tx.execute("DELETE FROM segments_fts WHERE task_id = ?1", params![id]);
+            tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+        let mut orphan_caches = Vec::new();
+        for dir in candidate_caches {
+            let ref_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE cache_dir = ?1",
+                    params![&dir],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if ref_count == 0 {
+                orphan_caches.push(dir);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(orphan_caches)
     }
 
     pub fn next_waiting_task(&self) -> Result<Option<TaskRecord>, String> {
@@ -699,5 +774,113 @@ mod tests {
         assert_eq!(compute_paragraph_idx(Some(1000), 0, 20, "你好。", 2500), 1);
         assert_eq!(compute_paragraph_idx(Some(1000), 1, 185, "说完这一句。", 1200), 2);
         assert_eq!(compute_paragraph_idx(Some(1000), 1, 185, "还没说完，", 1200), 1);
+    }
+
+    #[test]
+    fn restart_clears_segments_and_preserves_cache() {
+        let dir = std::env::temp_dir().join(format!("voiceink_restart_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+        let mut db = Database::open(&db_file).unwrap();
+
+        let task = TaskRecord {
+            id: "r1".into(),
+            parent_task_id: None,
+            file_name: "clip.mp4".into(),
+            source_path: r"D:\Videos\clip.mp4".into(),
+            source_dir: r"D:\Videos".into(),
+            file_size_bytes: 2048,
+            duration_ms: 12_000,
+            state: "cancel".into(),
+            error_code: Some("ERR".into()),
+            error_message: Some("boom".into()),
+            total_segments: 3,
+            done_segments: 1,
+            elapsed_ms: 500,
+            hotwords: Some(vec!["VoiceInk".into()]),
+            waveform: vec![0.1, 0.5, 0.9],
+            saved_paths: vec![r"D:\Videos\clip.txt".into()],
+            cache_dir: Some(r"C:\Cache\r1".into()),
+            is_archived: false,
+            created_at: 1000,
+            updated_at: 1000,
+            char_count: 0,
+            vad_segments: None,
+        };
+        db.insert_task(&task).unwrap();
+        db.insert_segments_batch(
+            "r1",
+            &[SegmentRecord {
+                idx: 0,
+                start_ms: 0,
+                end_ms: 1000,
+                paragraph_idx: 0,
+                raw_text: "半截文字".into(),
+                edited_text: "半截文字".into(),
+            }],
+            500,
+        )
+        .unwrap();
+
+        db.reset_task_for_restart("r1").unwrap();
+        let detail = db.get_task_detail("r1").unwrap().unwrap();
+        assert_eq!(detail.task.state, "wait");
+        assert_eq!(detail.task.done_segments, 0);
+        assert_eq!(detail.task.elapsed_ms, 0);
+        assert_eq!(detail.task.error_code, None);
+        assert_eq!(detail.task.error_message, None);
+        assert!(detail.task.saved_paths.is_empty());
+        assert!(!detail.task.is_archived);
+        assert!(detail.segments.is_empty());
+        assert_eq!(detail.task.cache_dir.as_deref(), Some(r"C:\Cache\r1"));
+        assert_eq!(detail.task.waveform, vec![0.1, 0.5, 0.9]);
+        assert_eq!(detail.task.hotwords, Some(vec!["VoiceInk".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_cache_refcount_protects_sibling() {
+        let dir = std::env::temp_dir().join(format!("voiceink_cache_rc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+        let mut db = Database::open(&db_file).unwrap();
+
+        let shared_cache = r"C:\Cache\shared".to_string();
+        for id in ["p1", "c1"] {
+            let task = TaskRecord {
+                id: id.into(),
+                parent_task_id: if id == "c1" { Some("p1".into()) } else { None },
+                file_name: format!("{}.mp4", id),
+                source_path: format!(r"D:\Videos\{}.mp4", id),
+                source_dir: r"D:\Videos".into(),
+                file_size_bytes: 100,
+                duration_ms: 1000,
+                state: "done".into(),
+                error_code: None,
+                error_message: None,
+                total_segments: 0,
+                done_segments: 0,
+                elapsed_ms: 0,
+                hotwords: None,
+                waveform: vec![],
+                saved_paths: vec![],
+                cache_dir: Some(shared_cache.clone()),
+                is_archived: true,
+                created_at: 1000,
+                updated_at: 1000,
+                char_count: 0,
+                vad_segments: None,
+            };
+            db.insert_task(&task).unwrap();
+        }
+
+        let orphans_after_first = db.delete_tasks_by_ids(&["p1".to_string()]).unwrap();
+        assert!(orphans_after_first.is_empty());
+
+        let orphans_after_second = db.delete_tasks_by_ids(&["c1".to_string()]).unwrap();
+        assert_eq!(orphans_after_second, vec![shared_cache]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

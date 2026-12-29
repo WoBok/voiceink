@@ -71,7 +71,15 @@ export const App: React.FC = () => {
 
   const [maximized, setMaximized] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [modal, setModal] = useState<'none' | 'health' | 'download' | 'settings' | 'quit'>('none');
+  const [modal, setModal] = useState<'none' | 'health' | 'download' | 'settings'>('none');
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [historyBump, setHistoryBump] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [dlProgress, setDlProgress] = useState<[DownloadProgressPayload | null, DownloadProgressPayload | null]>([
     null,
@@ -79,9 +87,12 @@ export const App: React.FC = () => {
   ]);
   const [toastMsg, setToastMsg] = useState('');
   const toastTimer = useRef<number | null>(null);
+  const bumpTimer = useRef<number | null>(null);
 
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
+  const historyOnRef = useRef<boolean>(false);
+  historyOnRef.current = historyOn;
 
   const toast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -97,8 +108,13 @@ export const App: React.FC = () => {
       ]);
       setQueueTasks(q);
       setHistoryTasks(h);
-      if (!selectedIdRef.current && q.length > 0) {
-        setSelectedId(q[0].id);
+      const cur = selectedIdRef.current;
+      const stillExists = cur !== null && (q.some((t) => t.id === cur) || h.some((t) => t.id === cur));
+      if (!stillExists) {
+        const activeList = historyOnRef.current ? h : q;
+        const nextId = activeList[0]?.id ?? null;
+        setSelectedId(nextId);
+        if (!nextId) setSegments([]);
       }
     } catch {
       // ignore initial race
@@ -185,6 +201,15 @@ export const App: React.FC = () => {
     return () => mq.removeEventListener('change', onChange);
   }, [config.theme]);
 
+  // Suppress default browser right-click menu in desktop shell
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('contextmenu', onContextMenu);
+    return () => window.removeEventListener('contextmenu', onContextMenu);
+  }, []);
+
   // Tauri events & native OS drag-and-drop
   useEffect(() => {
     const unlisteners: Array<Promise<() => void>> = [];
@@ -238,11 +263,21 @@ export const App: React.FC = () => {
     unlisteners.push(
       listen('task-deleted', (e) => {
         const deletedId = (e.payload as { taskId?: string })?.taskId;
-        refreshLists(historyQuery);
         if (deletedId && selectedIdRef.current === deletedId) {
           setSelectedId(null);
           setSegments([]);
         }
+        refreshLists(historyQuery);
+      }),
+    );
+    unlisteners.push(
+      listen<{ deletedIds?: string[] }>('tasks-cleared', (e) => {
+        const ids = e.payload?.deletedIds ?? [];
+        if (selectedIdRef.current && ids.includes(selectedIdRef.current)) {
+          setSelectedId(null);
+          setSegments([]);
+        }
+        refreshLists(historyQuery);
       }),
     );
     unlisteners.push(
@@ -280,14 +315,20 @@ export const App: React.FC = () => {
       ),
     );
     unlisteners.push(
-      listen<{ taskId: string; noSpeech?: boolean; savedPaths?: string[] }>('task-completed', (e) => {
+      listen<{ taskId: string; noSpeech?: boolean; archived?: boolean; savedPaths?: string[] }>('task-completed', (e) => {
         refreshLists(historyQuery);
+        if (e.payload.archived) {
+          setHistoryBump(false);
+          if (bumpTimer.current) window.clearTimeout(bumpTimer.current);
+          window.requestAnimationFrame(() => setHistoryBump(true));
+          bumpTimer.current = window.setTimeout(() => setHistoryBump(false), 600);
+        }
         if (e.payload.noSpeech) {
-          toast('已完成检测（未发现人声）');
+          toast('已完成检测（未发现人声），已移入历史记录');
         } else if (e.payload.savedPaths && e.payload.savedPaths.length > 0) {
-          toast(`转录完成，已自动保存 ${e.payload.savedPaths.length} 个文件`);
+          toast(`转录完成，已自动保存 ${e.payload.savedPaths.length} 个文件并移入历史记录`);
         } else {
-          toast('转录完成');
+          toast('转录完成，已自动移入历史记录');
         }
       }),
     );
@@ -316,7 +357,13 @@ export const App: React.FC = () => {
     );
     unlisteners.push(
       listen('request-quit-confirm', () => {
-        setModal('quit');
+        setConfirmDialog({
+          title: '退出声印？',
+          message: '当前仍有进行中的任务或模型下载，退出后任务将暂停并自动释放显存。',
+          confirmLabel: '退出并释放显存',
+          danger: true,
+          onConfirm: () => api.quitApp(),
+        });
       }),
     );
 
@@ -406,6 +453,123 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleRequeueTask = async (t: TaskRecord) => {
+    try {
+      const res = await api.requeueTask(t.id);
+      setHistoryOn(false);
+      setSelectedId(t.id);
+      setSegments([]);
+      await refreshLists(historyQuery);
+      toast(
+        res.reusedCache
+          ? '已复用音频/VAD 缓存，从第 0 段重新识别'
+          : '已原地重新加入队首，等待开始识别',
+      );
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const handleDeleteTask = async (t: TaskRecord) => {
+    const needConfirm =
+      t.isArchived ||
+      t.state === 'done' ||
+      (t.state === 'paused' && (t.doneSegments > 0 || t.charCount > 0));
+    const exec = async () => {
+      try {
+        await api.deleteTask(t.id, true);
+        toast(t.isArchived ? '已删除历史记录' : '已从队列移除');
+      } catch (e) {
+        toast(String(e));
+      }
+    };
+    if (!needConfirm) {
+      await exec();
+      return;
+    }
+    setConfirmDialog({
+      title: t.isArchived ? '删除历史记录？' : '删除已暂停的任务？',
+      message: t.isArchived
+        ? `确认删除「${t.fileName}」？仅删除软件内的转写记录与临时缓存，不会删除已导出到磁盘的文件。`
+        : `「${t.fileName}」已识别部分文字，删除后进度将清空，且不会影响已导出到磁盘的文件。`,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: exec,
+    });
+  };
+
+  const handleStartAll = async () => {
+    try {
+      const count = await api.startAllQueueTasks();
+      if (count > 0) {
+        await refreshLists(historyQuery);
+        toast(`已将 ${count} 个任务加入队列并按顺序开始`);
+      }
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const handleCancelAll = async () => {
+    try {
+      const count = await api.cancelAllQueueTasks();
+      if (count > 0) {
+        await refreshLists(historyQuery);
+        toast(`已取消 ${count} 个任务，可随时点击「重新开始」`);
+      }
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const handleClearStopped = async () => {
+    try {
+      const ids = await api.clearStoppedQueueTasks();
+      if (ids.length > 0) {
+        toast(`已清除 ${ids.length} 条已取消 / 失败任务`);
+      }
+    } catch (e) {
+      toast(String(e));
+    }
+  };
+
+  const handleClearQueue = () => {
+    const activeOrWait = queueTasks.filter(
+      (t) => t.state === 'audio' || t.state === 'vad' || t.state === 'asr' || t.state === 'wait',
+    ).length;
+    setConfirmDialog({
+      title: '清空当前队列？',
+      message: `将移除当前队列中的 ${queueTasks.length} 个任务${activeOrWait > 0 ? `（含 ${activeOrWait} 个进行中或排队中任务，会立即中止）` : ''}。已归档到「历史记录」的完成结果与已导出到磁盘的文件不受影响。`,
+      confirmLabel: '清空队列',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api.clearQueue();
+          toast('已清空当前队列');
+        } catch (e) {
+          toast(String(e));
+        }
+      },
+    });
+  };
+
+  const handleClearHistory = () => {
+    setConfirmDialog({
+      title: '清空所有历史记录？',
+      message: `将清空软件内的 ${historyTasks.length} 条历史转写记录。仅删除软件内记录与临时缓存，不会删除已自动保存或手动导出到磁盘的 .txt / .srt / .md 文件。`,
+      confirmLabel: '清空历史',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api.clearHistory();
+          toast('已清空历史记录');
+        } catch (e) {
+          toast(String(e));
+        }
+      },
+    });
+  };
+
   const currentTask =
     (historyOn ? historyTasks : queueTasks).find((t) => t.id === selectedId) ??
     queueTasks.find((t) => t.id === selectedId) ??
@@ -425,17 +589,26 @@ export const App: React.FC = () => {
             historyOn={historyOn}
             selectedId={selectedId}
             historyQuery={historyQuery}
+            historyBump={historyBump}
             audioProgressMap={audioProgressMap}
             onTabChange={(h) => setHistoryOn(h)}
             onHistoryQueryChange={setHistoryQuery}
             onSelect={setSelectedId}
             onPrioritize={async (t) => {
               await api.prioritizeTask(t.id);
+              await refreshLists(historyQuery);
               toast('已置顶任务');
             }}
+            onPauseResume={async (t) => {
+              const next = await api.pauseOrResumeTask(t.id);
+              await refreshLists(historyQuery);
+              toast(next === 'paused' ? '转录已暂停，保留当前进度' : '继续从断点转录');
+            }}
+            onRequeue={handleRequeueTask}
             onCancel={async (t) => {
               await api.cancelTask(t.id);
-              toast('已取消任务');
+              await refreshLists(historyQuery);
+              toast('已取消任务，可随时点击「重新开始」');
             }}
             onRerun={async (t) => {
               const words = t.hotwords ?? [];
@@ -451,12 +624,15 @@ export const App: React.FC = () => {
             }}
             onArchive={async (t, archived) => {
               await api.archiveTask(t.id, archived);
+              await refreshLists(historyQuery);
               toast(archived ? '已移入历史记录' : '已移回当前队列');
             }}
-            onDelete={async (t) => {
-              await api.deleteTask(t.id, true);
-              toast('已删除记录');
-            }}
+            onDelete={handleDeleteTask}
+            onStartAll={handleStartAll}
+            onCancelAll={handleCancelAll}
+            onClearStopped={handleClearStopped}
+            onClearQueue={handleClearQueue}
+            onClearHistory={handleClearHistory}
           />
         </aside>
 
@@ -473,7 +649,21 @@ export const App: React.FC = () => {
             setHistoryTasks((prev) => prev.map((t) => (t.id === currentTask.id ? { ...t, charCount: newCount } : t)));
           }}
           onPauseResume={async (t) => {
-            await api.pauseOrResumeTask(t.id);
+            const next = await api.pauseOrResumeTask(t.id);
+            await refreshLists(historyQuery);
+            toast(next === 'paused' ? '转录已暂停，保留当前进度' : '继续从断点转录');
+          }}
+          onRequeue={handleRequeueTask}
+          onCancel={async (t) => {
+            await api.cancelTask(t.id);
+            await refreshLists(historyQuery);
+            toast('已取消任务，可随时点击「重新开始」');
+          }}
+          onDelete={handleDeleteTask}
+          onPrioritize={async (t) => {
+            await api.prioritizeTask(t.id);
+            await refreshLists(historyQuery);
+            toast('已置顶任务');
           }}
           onRerunWithHotwords={async (t, words) => {
             await api.rerunWithHotwords(t.id, words);
@@ -576,14 +766,18 @@ export const App: React.FC = () => {
         />
       )}
 
-      {modal === 'quit' && (
+      {confirmDialog && (
         <ConfirmModal
-          title="退出声印？"
-          message="当前仍有进行中的任务或模型下载，退出后任务将暂停并自动释放显存。"
-          confirmLabel="退出并释放显存"
-          danger
-          onConfirm={() => api.quitApp()}
-          onCancel={() => setModal('none')}
+          title={confirmDialog.title}
+          message={confirmDialog.message}
+          confirmLabel={confirmDialog.confirmLabel}
+          danger={confirmDialog.danger}
+          onConfirm={async () => {
+            const action = confirmDialog.onConfirm;
+            setConfirmDialog(null);
+            await action();
+          }}
+          onCancel={() => setConfirmDialog(null)}
         />
       )}
 

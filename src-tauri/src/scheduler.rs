@@ -1,7 +1,7 @@
 use crate::config::ConfigManager;
 use crate::db::{compute_paragraph_idx, now_ms, Database, SegmentRecord, TaskRecord};
 use crate::export::auto_save_task;
-use crate::media::{cleanup_cache, compute_waveform_bins, extract_audio_wav, probe_media};
+use crate::media::{cleanup_cache, compute_waveform_bins, extract_audio_wav, probe_media, AudioExtractError};
 use crate::paths::cache_dir;
 use crate::preflight::{check_models, resolve_ffmpeg, run_preflight, ASR_REPO_ID, VAD_REPO_ID};
 use crate::worker::{WorkerClient, WorkerEvent};
@@ -41,6 +41,7 @@ pub struct AppState {
     pub model_state: Arc<Mutex<ModelLifecycleState>>,
     pub last_used: Arc<Mutex<Instant>>,
     pub active_task_id: Arc<Mutex<Option<String>>>,
+    pub audio_cancel_tx: Arc<Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>>,
     pub queue_busy: Arc<Mutex<bool>>,
     pub download_active: Arc<Mutex<bool>>,
 }
@@ -58,8 +59,27 @@ impl AppState {
             })),
             last_used: Arc::new(Mutex::new(Instant::now())),
             active_task_id: Arc::new(Mutex::new(None)),
+            audio_cancel_tx: Arc::new(Mutex::new(None)),
             queue_busy: Arc::new(Mutex::new(false)),
             download_active: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    pub async fn abort_active_task(&self, task_id: &str) {
+        {
+            let mut guard = self.audio_cancel_tx.lock().await;
+            if let Some((tid, _)) = guard.as_ref() {
+                if tid == task_id {
+                    if let Some((_, tx)) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+        if self.active_task_id.lock().await.as_deref() == Some(task_id) {
+            if let Some(w) = self.worker.lock().await.clone() {
+                let _ = w.call("cancel", json!({ "task_id": task_id })).await;
+            }
         }
     }
 
@@ -82,12 +102,14 @@ impl AppState {
 
         let active_id = self.active_task_id.lock().await.clone();
         if let Some(tid) = active_id {
-            if let Some(w) = self.worker.lock().await.clone() {
-                let _ = w.call("cancel", json!({ "task_id": tid })).await;
-            }
+            self.abort_active_task(&tid).await;
             let db = self.db.lock().await;
-            let _ = db.update_task_state(&tid, "paused", None, None);
-            let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+            if let Ok(Some(task)) = db.get_task(&tid) {
+                if task.state != "cancel" && task.state != "done" {
+                    let _ = db.update_task_state(&tid, "paused", None, None);
+                    let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                }
+            }
         }
 
         let taken = self.worker.lock().await.take();
@@ -523,9 +545,21 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             }
         };
 
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        {
+            *state.audio_cancel_tx.lock().await = Some((task_id.clone(), cancel_tx));
+        }
+        if current_state_is_stopped_or_missing(app, &task_id).await {
+            let mut guard = state.audio_cancel_tx.lock().await;
+            if guard.as_ref().map(|(tid, _)| tid.as_str()) == Some(task_id.as_str()) {
+                guard.take();
+            }
+            return Ok(());
+        }
+
         let app_prog = app.clone();
         let tid_prog = task_id.clone();
-        let extract_res = extract_audio_wav(&ffmpeg_exe, &src, &wav_path, duration_ms, move |pct| {
+        let extract_res = extract_audio_wav(&ffmpeg_exe, &src, &wav_path, duration_ms, cancel_rx, move |pct| {
             let _ = app_prog.emit(
                 "task-progress",
                 json!({ "taskId": tid_prog, "state": "audio", "progress": pct }),
@@ -533,9 +567,26 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         })
         .await;
 
-        if let Err(err) = extract_res {
-            fail_task(app, &task_id, "AUDIO_DECODE_ERROR", &err).await;
-            return Err(err);
+        {
+            let mut guard = state.audio_cancel_tx.lock().await;
+            if guard.as_ref().map(|(tid, _)| tid.as_str()) == Some(task_id.as_str()) {
+                guard.take();
+            }
+        }
+
+        match extract_res {
+            Ok(()) => {}
+            Err(AudioExtractError::Cancelled) => return Ok(()),
+            Err(AudioExtractError::Failed(err)) => {
+                if !current_state_is_stopped_or_missing(app, &task_id).await {
+                    fail_task(app, &task_id, "AUDIO_DECODE_ERROR", &err).await;
+                }
+                return Err(err);
+            }
+        }
+
+        if current_state_is_stopped_or_missing(app, &task_id).await {
+            return Ok(());
         }
 
         let wf = compute_waveform_bins(&wav_path, 150);
@@ -568,8 +619,8 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         }
     };
 
-    // Check if paused/cancelled while loading model
-    if current_state_is_stopped(app, &task_id).await {
+    // Check if paused/cancelled/deleted while loading model
+    if current_state_is_stopped_or_missing(app, &task_id).await {
         return Ok(());
     }
 
@@ -615,14 +666,25 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         serde_json::from_str(&content).unwrap_or_default()
     };
 
+    if current_state_is_stopped_or_missing(app, &task_id).await {
+        return Ok(());
+    }
+
     if segments.is_empty() {
         let elapsed_ms = base_elapsed + started.elapsed().as_millis() as i64;
         let db = state.db.lock().await;
         let _ = db.update_task_elapsed(&task_id, elapsed_ms);
         let _ = db.update_task_state(&task_id, "done", Some("NO_SPEECH_DETECTED"), Some("未检测到有效人声"));
+        let _ = db.set_task_archived(&task_id, true);
         let _ = app.emit(
             "task-completed",
-            json!({ "taskId": task_id, "elapsedMs": elapsed_ms, "noSpeech": true, "savedPaths": [] }),
+            json!({
+                "taskId": task_id,
+                "elapsedMs": elapsed_ms,
+                "noSpeech": true,
+                "archived": true,
+                "savedPaths": []
+            }),
         );
         return Ok(());
     }
@@ -663,11 +725,15 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
 
     match asr_res {
         Ok(_) => {
+            if current_state_is_stopped_or_missing(app, &task_id).await {
+                return Ok(());
+            }
             let mut saved_paths = Vec::new();
             let segs = {
                 let db = state.db.lock().await;
                 let _ = db.update_task_elapsed(&task_id, elapsed_ms);
                 let _ = db.update_task_state(&task_id, "done", None, None);
+                let _ = db.set_task_archived(&task_id, true);
                 db.get_segments(&task_id).unwrap_or_default()
             };
 
@@ -693,6 +759,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
                     "taskId": task_id,
                     "elapsedMs": elapsed_ms,
                     "noSpeech": false,
+                    "archived": true,
                     "savedPaths": saved_paths
                 }),
             );
@@ -718,16 +785,20 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         }
         Err(err) => {
             let db = state.db.lock().await;
+            let Some(existing) = db.get_task(&task_id).ok().flatten() else {
+                return Ok(());
+            };
             let _ = db.update_task_elapsed(&task_id, elapsed_ms);
             if err.code == "CANCELLED" {
-                let current = db.get_task(&task_id).ok().flatten().map(|t| t.state).unwrap_or_default();
-                if current != "cancel" {
+                if existing.state != "cancel" && existing.state != "paused" {
                     let _ = db.update_task_state(&task_id, "paused", None, None);
                     let _ = app.emit(
                         "task-updated",
                         json!({ "taskId": task_id, "state": "paused", "elapsedMs": elapsed_ms }),
                     );
                 }
+                Ok(())
+            } else if existing.state == "cancel" || existing.state == "paused" {
                 Ok(())
             } else {
                 let _ = db.update_task_state(&task_id, "error", Some(&err.code), Some(&err.message));
@@ -762,13 +833,13 @@ async fn fail_task(app: &AppHandle, task_id: &str, code: &str, message: &str) {
     );
 }
 
-async fn current_state_is_stopped(app: &AppHandle, task_id: &str) -> bool {
+async fn current_state_is_stopped_or_missing(app: &AppHandle, task_id: &str) -> bool {
     let state = app.state::<AppState>();
     let db = state.db.lock().await;
-    matches!(
-        db.get_task(task_id).ok().flatten().map(|t| t.state).as_deref(),
-        Some("paused" | "cancel" | "error")
-    )
+    match db.get_task(task_id).ok().flatten().map(|t| t.state) {
+        None => true,
+        Some(s) => matches!(s.as_str(), "paused" | "cancel" | "error" | "done"),
+    }
 }
 
 pub fn spawn_background_monitors(app: AppHandle) {

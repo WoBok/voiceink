@@ -223,6 +223,16 @@ async fn enqueue_paths(
     Ok(created)
 }
 
+fn remove_orphan_cache_dirs(dirs: Vec<String>) {
+    let root = cache_dir();
+    for dir in dirs {
+        let p = PathBuf::from(&dir);
+        if p.starts_with(&root) && p != root {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
 #[tauri::command]
 async fn pause_or_resume_task(
     app: AppHandle,
@@ -237,16 +247,24 @@ async fn pause_or_resume_task(
     };
 
     if matches!(current_state.as_str(), "audio" | "vad" | "asr") {
-        if let Some(w) = state.worker.lock().await.clone() {
-            let _ = w.call("cancel", json!({ "task_id": task_id })).await;
+        {
+            let db = state.db.lock().await;
+            db.update_task_state(&task_id, "paused", None, None)?;
         }
-        let db = state.db.lock().await;
-        db.update_task_state(&task_id, "paused", None, None)?;
+        state.abort_active_task(&task_id).await;
         let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "paused" }));
         Ok("paused".to_string())
-    } else if matches!(current_state.as_str(), "paused" | "error") {
+    } else if current_state == "paused" {
         let db = state.db.lock().await;
         db.update_task_state(&task_id, "wait", None, None)?;
+        db.move_task_to_top(&task_id)?;
+        drop(db);
+        let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait" }));
+        trigger_queue_runner(app);
+        Ok("wait".to_string())
+    } else if matches!(current_state.as_str(), "cancel" | "error") {
+        let mut db = state.db.lock().await;
+        db.reset_task_for_restart(&task_id)?;
         db.move_task_to_top(&task_id)?;
         drop(db);
         let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait" }));
@@ -258,20 +276,157 @@ async fn pause_or_resume_task(
 }
 
 #[tauri::command]
+async fn requeue_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<serde_json::Value, String> {
+    let reused_cache = {
+        let mut db = state.db.lock().await;
+        let task = db
+            .get_task(&task_id)?
+            .ok_or_else(|| "任务不存在".to_string())?;
+        let has_cache = task
+            .cache_dir
+            .as_ref()
+            .map(|d| {
+                let p = PathBuf::from(d);
+                p.join("audio.wav").is_file() && p.join("vad.json").is_file()
+            })
+            .unwrap_or(false);
+        db.reset_task_for_restart(&task_id)?;
+        db.move_task_to_top(&task_id)?;
+        has_cache
+    };
+    let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "wait" }));
+    trigger_queue_runner(app);
+    Ok(json!({ "reusedCache": reused_cache }))
+}
+
+#[tauri::command]
 async fn cancel_task(
     app: AppHandle,
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<(), String> {
-    if state.active_task_id.lock().await.as_deref() == Some(task_id.as_str()) {
-        if let Some(w) = state.worker.lock().await.clone() {
-            let _ = w.call("cancel", json!({ "task_id": task_id })).await;
-        }
+    {
+        let db = state.db.lock().await;
+        db.update_task_state(&task_id, "cancel", None, None)?;
     }
-    let db = state.db.lock().await;
-    db.update_task_state(&task_id, "cancel", None, None)?;
+    state.abort_active_task(&task_id).await;
     let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "cancel" }));
     Ok(())
+}
+
+#[tauri::command]
+async fn start_all_queue_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let started = {
+        let mut db = state.db.lock().await;
+        let paused_ids = db.list_queue_task_ids_by_states(&["paused"])?;
+        let stopped_ids = db.list_queue_task_ids_by_states(&["cancel", "error"])?;
+        for id in &paused_ids {
+            db.update_task_state(id, "wait", None, None)?;
+        }
+        for id in &stopped_ids {
+            db.reset_task_for_restart(id)?;
+        }
+        paused_ids.len() + stopped_ids.len()
+    };
+    if started > 0 {
+        let _ = app.emit("task-updated", json!({ "bulk": true }));
+        trigger_queue_runner(app);
+    }
+    Ok(started)
+}
+
+#[tauri::command]
+async fn cancel_all_queue_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let ids = {
+        let db = state.db.lock().await;
+        let ids = db.list_queue_task_ids_by_states(&["audio", "vad", "asr", "wait", "paused"])?;
+        for id in &ids {
+            db.update_task_state(id, "cancel", None, None)?;
+        }
+        ids
+    };
+    let active_id = state.active_task_id.lock().await.clone();
+    if let Some(aid) = active_id {
+        if ids.iter().any(|id| id == &aid) {
+            state.abort_active_task(&aid).await;
+        }
+    }
+    if !ids.is_empty() {
+        let _ = app.emit("task-updated", json!({ "bulk": true }));
+    }
+    Ok(ids.len())
+}
+
+#[tauri::command]
+async fn clear_stopped_queue_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let (ids, orphans) = {
+        let mut db = state.db.lock().await;
+        let ids = db.list_queue_task_ids_by_states(&["cancel", "error"])?;
+        let orphans = db.delete_tasks_by_ids(&ids)?;
+        (ids, orphans)
+    };
+    remove_orphan_cache_dirs(orphans);
+    if !ids.is_empty() {
+        let _ = app.emit("tasks-cleared", json!({ "deletedIds": ids }));
+    }
+    Ok(ids)
+}
+
+#[tauri::command]
+async fn clear_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let ids = {
+        let db = state.db.lock().await;
+        db.list_task_ids_by_archived(false)?
+    };
+    let active_id = state.active_task_id.lock().await.clone();
+    if let Some(aid) = active_id {
+        if ids.iter().any(|id| id == &aid) {
+            state.abort_active_task(&aid).await;
+        }
+    }
+    let orphans = {
+        let mut db = state.db.lock().await;
+        db.delete_tasks_by_ids(&ids)?
+    };
+    remove_orphan_cache_dirs(orphans);
+    if !ids.is_empty() {
+        let _ = app.emit("tasks-cleared", json!({ "deletedIds": ids }));
+    }
+    Ok(ids)
+}
+
+#[tauri::command]
+async fn clear_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let (ids, orphans) = {
+        let mut db = state.db.lock().await;
+        let ids = db.list_task_ids_by_archived(true)?;
+        let orphans = db.delete_tasks_by_ids(&ids)?;
+        (ids, orphans)
+    };
+    remove_orphan_cache_dirs(orphans);
+    if !ids.is_empty() {
+        let _ = app.emit("tasks-cleared", json!({ "deletedIds": ids }));
+    }
+    Ok(ids)
 }
 
 #[tauri::command]
@@ -327,7 +482,7 @@ async fn rerun_with_hotwords(
         hotwords: Some(hotwords),
         waveform: if reuse_cache { parent.waveform } else { Vec::new() },
         saved_paths: Vec::new(),
-        cache_dir: if reuse_cache { parent.cache_dir } else { Some(cache_dir().to_string_lossy().to_string()) },
+        cache_dir: if reuse_cache { parent.cache_dir } else { None },
         is_archived: false,
         created_at: now,
         updated_at: now,
@@ -365,22 +520,13 @@ async fn delete_task(
     task_id: String,
     remove_cache: bool,
 ) -> Result<(), String> {
-    if state.active_task_id.lock().await.as_deref() == Some(task_id.as_str()) {
-        if let Some(w) = state.worker.lock().await.clone() {
-            let _ = w.call("cancel", json!({ "task_id": task_id })).await;
-        }
-    }
-    let cache = {
-        let db = state.db.lock().await;
-        db.delete_task(&task_id)?
+    state.abort_active_task(&task_id).await;
+    let orphans = {
+        let mut db = state.db.lock().await;
+        db.delete_tasks_by_ids(&[task_id.clone()])?
     };
     if remove_cache {
-        if let Some(dir) = cache {
-            let p = PathBuf::from(&dir);
-            if p.starts_with(cache_dir()) {
-                let _ = std::fs::remove_dir_all(p);
-            }
-        }
+        remove_orphan_cache_dirs(orphans);
     }
     let _ = app.emit("task-deleted", json!({ "taskId": task_id }));
     Ok(())
@@ -611,7 +757,13 @@ pub fn run() {
             get_task_detail,
             enqueue_paths,
             pause_or_resume_task,
+            requeue_task,
             cancel_task,
+            start_all_queue_tasks,
+            cancel_all_queue_tasks,
+            clear_stopped_queue_tasks,
+            clear_queue,
+            clear_history,
             prioritize_task,
             rerun_with_hotwords,
             archive_task,

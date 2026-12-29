@@ -38,8 +38,20 @@ export const api = {
     invoke<TaskRecord[]>('enqueue_paths', { paths }),
   pauseOrResumeTask: (taskId: string) =>
     invoke<string>('pause_or_resume_task', { taskId }),
+  requeueTask: (taskId: string) =>
+    invoke<{ reusedCache: boolean }>('requeue_task', { taskId }),
   cancelTask: (taskId: string) =>
     invoke<void>('cancel_task', { taskId }),
+  startAllQueueTasks: () =>
+    invoke<number>('start_all_queue_tasks'),
+  cancelAllQueueTasks: () =>
+    invoke<number>('cancel_all_queue_tasks'),
+  clearStoppedQueueTasks: () =>
+    invoke<string[]>('clear_stopped_queue_tasks'),
+  clearQueue: () =>
+    invoke<string[]>('clear_queue'),
+  clearHistory: () =>
+    invoke<string[]>('clear_history'),
   prioritizeTask: (taskId: string) =>
     invoke<void>('prioritize_task', { taskId }),
   rerunWithHotwords: (parentTaskId: string, hotwords: string[]) =>

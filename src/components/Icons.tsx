@@ -22,7 +22,6 @@ const PATHS: Record<string, string> = {
   timer: 'M20 13a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M10 2h4m-2 0v3m6 2 2-2m-8 8 3-3',
   lang: 'M2 5h12M8 3v2m3 0c-1 6-4 9-9 12 M5 9c1 2 3 5 6 6m1 6 5-13 5 13m-8-5h6',
   type: 'M3 6V4h18v2M12 4v16m-4 0h8',
-  file: 'M5 2h9l5 5v14H5z M14 2v6h5 M10 11l5 3-5 3z',
   audio: 'M4 10v4m4-9v14m4-17v20m4-16v12m4-8v4',
   check: 'M4 12l5 5L20 6',
   ok: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M7.5 12l3 3 6-6',
@@ -40,6 +39,35 @@ const PATHS: Record<string, string> = {
 };
 
 export const Icon: React.FC<{ name: string; className?: string }> = ({ name, className }) => {
+  if (name === 'video') {
+    return (
+      <svg
+        aria-hidden="true"
+        className={`od-icon${className ? ` ${className}` : ''}`}
+        viewBox="0 0 24 24"
+        fill="none"
+      >
+        <rect x="2.75" y="4.5" width="18.5" height="15" rx="4.5" stroke="currentColor" strokeWidth="1.8" />
+        <path
+          d="M10.2 9.45c0-.66.72-1.06 1.28-.72l4.2 2.55c.54.33.54 1.11 0 1.44l-4.2 2.55c-.56.34-1.28-.06-1.28-.72v-5.1z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
+  if (name === 'file') {
+    return (
+      <svg
+        aria-hidden="true"
+        className={`od-icon${className ? ` ${className}` : ''}`}
+        viewBox="0 0 24 24"
+        fill="none"
+      >
+        <rect x="4.5" y="3" width="15" height="18" rx="3.5" stroke="currentColor" strokeWidth="1.75" />
+        <path d="M8.5 9h7M8.5 13h7M8.5 17h4.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+      </svg>
+    );
+  }
   const strokeWidth = name === 'more' || name === 'pause' ? 3 : name === 'upload' ? 1.5 : 1.7;
   return (
     <svg

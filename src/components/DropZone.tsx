@@ -36,7 +36,7 @@ export const DropZone: React.FC<DropZoneProps> = ({ onPathsSelected }) => {
       <div className="drop-emblem" aria-hidden="true">
         <Icon name="upload" />
       </div>
-      <h2>拖入视频或音频，松手即识别</h2>
+      <h2>拖入视频或音频</h2>
       <small>支持 MP4 / MKV / MOV / MP3 / WAV 等及文件夹</small>
       <div className="row">
         <button type="button" className="outline" onClick={handlePickFiles}>

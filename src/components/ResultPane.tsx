@@ -13,6 +13,10 @@ interface ResultPaneProps {
   globalHotwords: string;
   onUpdateSegment: (idx: number, text: string) => void;
   onPauseResume: (task: TaskRecord) => void;
+  onRequeue: (task: TaskRecord) => void;
+  onCancel: (task: TaskRecord) => void;
+  onDelete: (task: TaskRecord) => void;
+  onPrioritize: (task: TaskRecord) => void;
   onRerunWithHotwords: (task: TaskRecord, hotwords: string[]) => void;
   onExport: (task: TaskRecord, format: ExportFormat, targetPath: string) => void;
   onToast: (msg: string) => void;
@@ -36,6 +40,10 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   globalHotwords,
   onUpdateSegment,
   onPauseResume,
+  onRequeue,
+  onCancel,
+  onDelete,
+  onPrioritize,
   onRerunWithHotwords,
   onExport,
   onToast,
@@ -287,27 +295,97 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
       <section className="od-scroll text-area" ref={bodyRef}>
         {segments.length === 0 ? (
           <div className="empty">
-            <Icon name={task.state === 'error' ? 'error' : busy ? 'spin' : 'file'} />
+            <div
+              className={`empty-emblem subtle${
+                task.state === 'error' ? ' err' : task.state === 'paused' ? ' warn' : ''
+              }`}
+              aria-hidden="true"
+            >
+              <Icon
+                name={
+                  task.state === 'error'
+                    ? 'error'
+                    : task.state === 'cancel'
+                      ? 'close'
+                      : task.state === 'paused'
+                        ? 'pause'
+                        : task.state === 'wait'
+                          ? 'clock'
+                          : busy
+                            ? 'spin'
+                            : 'video'
+                }
+              />
+            </div>
+            <strong>
+              {task.state === 'error'
+                ? '任务处理失败'
+                : task.state === 'cancel'
+                  ? '已取消'
+                  : task.state === 'paused'
+                    ? '已暂停'
+                    : task.state === 'wait'
+                      ? '排队中'
+                      : task.errorCode === 'NO_SPEECH_DETECTED'
+                        ? '未发现有效人声'
+                        : ''}
+            </strong>
             <p className="small">
               {task.state === 'error'
                 ? task.errorMessage || '任务处理失败，请检查日志或重试。'
-                : task.errorCode === 'NO_SPEECH_DETECTED'
-                  ? '已完成检测，但未在音轨中发现有效人声。'
-                  : busy
-                    ? task.state === 'audio'
-                      ? '正在使用 FFmpeg 提取 16kHz 单声道音轨…'
-                      : task.state === 'vad'
-                        ? '正在运行 fsmn-vad 检测人声片段…'
-                        : '正在等待首批识别结果返回…'
-                    : task.state === 'paused'
-                      ? '任务已暂停，点击底部继续按钮可从断点恢复。'
-                      : '暂无转写结果'}
+                : task.state === 'cancel'
+                  ? task.cacheDir
+                    ? '重新开始将清空半截文字从第 0 段识别，并直接复用已提取的音频/VAD 缓存。'
+                    : '重新开始将原地回到队列顶部，不产生重复卡片。'
+                  : task.state === 'wait'
+                    ? '上一项处理完成后将自动开始转录。'
+                    : task.errorCode === 'NO_SPEECH_DETECTED'
+                      ? '已完成检测，但未在音轨中发现有效人声。'
+                      : busy
+                        ? task.state === 'audio'
+                          ? '正在使用 FFmpeg 提取 16kHz 单声道音轨…'
+                          : task.state === 'vad'
+                            ? '正在运行 fsmn-vad 检测人声片段…'
+                            : '正在等待首批识别结果返回…'
+                        : task.state === 'paused'
+                          ? '任务已暂停，可从当前断点继续转录。'
+                          : '暂无转写结果'}
             </p>
-            {(task.state === 'paused' || task.state === 'error') && (
-              <button type="button" className="primary" onClick={() => onPauseResume(task)}>
-                <Icon name="start" />
-                {task.state === 'error' ? '重试任务' : '继续转录'}
-              </button>
+            {task.state === 'wait' && (
+              <div className="empty-actions">
+                <button type="button" className="outline" onClick={() => onPrioritize(task)}>
+                  <Icon name="top" />
+                  优先处理
+                </button>
+                <button type="button" className="outline" onClick={() => onDelete(task)}>
+                  <Icon name="bin" />
+                  移出队列
+                </button>
+              </div>
+            )}
+            {(task.state === 'cancel' || task.state === 'error') && (
+              <div className="empty-actions">
+                <button type="button" className="primary" onClick={() => onRequeue(task)}>
+                  <Icon name="redo" />
+                  {task.state === 'error' ? '重试任务' : '重新开始'}
+                </button>
+                <button type="button" className="outline" onClick={() => onDelete(task)}>
+                  <Icon name="bin" />
+                  移出队列
+                </button>
+              </div>
+            )}
+            {task.state === 'paused' && (
+              <div className="empty-actions">
+                <button type="button" className="primary" onClick={() => onPauseResume(task)}>
+                  <Icon name="start" />
+                  继续转录
+                </button>
+                <button type="button" className="outline" onClick={() => onCancel(task)}>
+                  <Icon name="close" />
+                  取消任务
+                </button>
+              </div>
             )}
           </div>
         ) : view === 'plain' ? (
@@ -404,54 +482,82 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
         )}
       </section>
 
-      {(busy || task.state === 'done' || task.state === 'paused') && (
+      {(busy || task.state === 'done' || task.state === 'paused' || ((task.state === 'cancel' || task.state === 'error') && segments.length > 0)) && (
         <div className="row stream-bar">
-          <div className="od-field" style={{ whiteSpace: 'nowrap' }}>
-            <b className={busy ? 'blue' : task.state === 'paused' ? 'warning' : 'good'}>
-              {task.state === 'paused'
-                ? '转录已暂停'
-                : task.state === 'audio'
-                  ? 'FFmpeg 抽音中'
-                  : task.state === 'vad'
-                    ? 'VAD 切片中'
-                    : task.state === 'asr'
-                      ? '正在转录'
-                      : '转录完成'}
-            </b>
-            <small>
-              {task.state === 'audio'
-                ? '提取音轨'
-                : task.state === 'vad'
-                  ? '检测人声'
-                  : `${task.doneSegments} / ${task.totalSegments} 段`}
-            </small>
-          </div>
-
-          <svg className="wave-svg" viewBox="0 0 600 44" preserveAspectRatio="none" aria-label={`处理进度 ${pct}%`}>
-            <defs>
-              <clipPath id="vi-wave-clip">
-                <rect width={clipX} height="44" />
-              </clipPath>
-            </defs>
-            <path d={wavePath} stroke="var(--track)" strokeWidth="2.5" strokeLinecap="round" />
-            <path d={wavePath} stroke="var(--wave)" strokeWidth="2.5" strokeLinecap="round" clipPath="url(#vi-wave-clip)" />
-            {busy && <path d={`M${clipX} 0v44`} stroke="var(--blue)" strokeWidth="1.6" />}
-          </svg>
-
-          <span className="num">{pct}%</span>
-
-          {busy || task.state === 'paused' ? (
-            <button
-              type="button"
-              className="outline ico action-round"
-              title={busy ? '暂停转录' : '继续转录'}
-              aria-label={busy ? '暂停转录' : '继续转录'}
-              onClick={() => onPauseResume(task)}
-            >
-              <Icon name={busy ? 'pause' : 'start'} />
-            </button>
+          {(task.state === 'cancel' || task.state === 'error') && segments.length > 0 ? (
+            <>
+              <div className="od-field" style={{ whiteSpace: 'nowrap' }}>
+                <b className={task.state === 'error' ? 'bad' : 'muted'}>
+                  {task.state === 'error' ? '任务已失败' : '任务已取消'}
+                </b>
+                <small>
+                  {task.state === 'error'
+                    ? task.errorMessage || '可点击重试重新识别'
+                    : task.cacheDir
+                      ? '保留音频/VAD 缓存，重新开始将从第 0 段识别'
+                      : '重新开始将从第 0 段识别'}
+                </small>
+              </div>
+              <div className="grow" />
+              <button type="button" className="outline" onClick={() => onDelete(task)}>
+                <Icon name="bin" />
+                移出队列
+              </button>
+              <button type="button" className="primary" onClick={() => onRequeue(task)}>
+                <Icon name="redo" />
+                {task.state === 'error' ? '重试任务' : '重新开始'}
+              </button>
+            </>
           ) : (
-            <Icon name="ok" className="good" />
+            <>
+              <div className="od-field" style={{ whiteSpace: 'nowrap' }}>
+                <b className={busy ? 'blue' : task.state === 'paused' ? 'warning' : 'good'}>
+                  {task.state === 'paused'
+                    ? '转录已暂停'
+                    : task.state === 'audio'
+                      ? 'FFmpeg 抽音中'
+                      : task.state === 'vad'
+                        ? 'VAD 切片中'
+                        : task.state === 'asr'
+                          ? '正在转录'
+                          : '转录完成'}
+                </b>
+                <small>
+                  {task.state === 'audio'
+                    ? '提取音轨'
+                    : task.state === 'vad'
+                      ? '检测人声'
+                      : `${task.doneSegments} / ${task.totalSegments} 段`}
+                </small>
+              </div>
+
+              <svg className="wave-svg" viewBox="0 0 600 44" preserveAspectRatio="none" aria-label={`处理进度 ${pct}%`}>
+                <defs>
+                  <clipPath id="vi-wave-clip">
+                    <rect width={clipX} height="44" />
+                  </clipPath>
+                </defs>
+                <path d={wavePath} stroke="var(--track)" strokeWidth="2.5" strokeLinecap="round" />
+                <path d={wavePath} stroke="var(--wave)" strokeWidth="2.5" strokeLinecap="round" clipPath="url(#vi-wave-clip)" />
+                {busy && <path d={`M${clipX} 0v44`} stroke="var(--blue)" strokeWidth="1.6" />}
+              </svg>
+
+              <span className="num">{pct}%</span>
+
+              {busy || task.state === 'paused' ? (
+                <button
+                  type="button"
+                  className="outline ico action-round"
+                  title={busy ? '暂停转录' : '继续转录'}
+                  aria-label={busy ? '暂停转录' : '继续转录'}
+                  onClick={() => onPauseResume(task)}
+                >
+                  <Icon name={busy ? 'pause' : 'start'} />
+                </button>
+              ) : (
+                <Icon name="ok" className="good" />
+              )}
+            </>
           )}
         </div>
       )}

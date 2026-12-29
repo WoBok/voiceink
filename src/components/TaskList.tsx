@@ -10,16 +10,24 @@ interface TaskListProps {
   historyOn: boolean;
   selectedId: string | null;
   historyQuery: string;
+  historyBump: boolean;
   audioProgressMap: Record<string, number>;
   onTabChange: (history: boolean) => void;
   onHistoryQueryChange: (q: string) => void;
   onSelect: (id: string) => void;
   onPrioritize: (task: TaskRecord) => void;
+  onPauseResume: (task: TaskRecord) => void;
+  onRequeue: (task: TaskRecord) => void;
   onCancel: (task: TaskRecord) => void;
   onRerun: (task: TaskRecord) => void;
   onOpenFolder: (task: TaskRecord) => void;
   onArchive: (task: TaskRecord, archived: boolean) => void;
   onDelete: (task: TaskRecord) => void;
+  onStartAll: () => void;
+  onCancelAll: () => void;
+  onClearStopped: () => void;
+  onClearQueue: () => void;
+  onClearHistory: () => void;
 }
 
 const isActive = (t: TaskRecord) => t.state === 'audio' || t.state === 'vad' || t.state === 'asr';
@@ -61,31 +69,52 @@ export const TaskList: React.FC<TaskListProps> = ({
   historyOn,
   selectedId,
   historyQuery,
+  historyBump,
   audioProgressMap,
   onTabChange,
   onHistoryQueryChange,
   onSelect,
   onPrioritize,
+  onPauseResume,
+  onRequeue,
   onCancel,
   onRerun,
   onOpenFolder,
   onArchive,
   onDelete,
+  onStartAll,
+  onCancelAll,
+  onClearStopped,
+  onClearQueue,
+  onClearHistory,
 }) => {
   const [menuTask, setMenuTask] = useState<{ task: TaskRecord; x: number; y: number } | null>(null);
+  const [manageMenu, setManageMenu] = useState<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
-    if (!menuTask) return;
-    const close = () => setMenuTask(null);
+    if (!menuTask && !manageMenu) return;
+    const close = () => {
+      setMenuTask(null);
+      setManageMenu(null);
+    };
     window.addEventListener('click', close);
     window.addEventListener('keydown', close);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', close);
     };
-  }, [menuTask]);
+  }, [menuTask, manageMenu]);
 
   const items = historyOn ? historyTasks : queueTasks;
+  const startableCount = queueTasks.filter(
+    (t) => t.state === 'paused' || t.state === 'cancel' || t.state === 'error',
+  ).length;
+  const cancellableCount = queueTasks.filter(
+    (t) => isActive(t) || t.state === 'wait' || t.state === 'paused',
+  ).length;
+  const stoppedCount = queueTasks.filter(
+    (t) => t.state === 'cancel' || t.state === 'error',
+  ).length;
 
   return (
     <>
@@ -104,7 +133,45 @@ export const TaskList: React.FC<TaskListProps> = ({
           onClick={() => onTabChange(true)}
         >
           历史记录
+          <span className={`count${historyBump ? ' bump' : ''}`}>{historyTasks.length}</span>
         </button>
+        {!historyOn && queueTasks.length > 0 && (
+          <button
+            type="button"
+            className="tab-clear"
+            aria-haspopup="menu"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuTask(null);
+              const rect = e.currentTarget.getBoundingClientRect();
+              setManageMenu((prev) =>
+                prev
+                  ? null
+                  : {
+                      x: Math.max(8, Math.min(rect.right - 200, window.innerWidth - 212)),
+                      y: Math.min(rect.bottom + 4, window.innerHeight - 220),
+                    },
+              );
+            }}
+          >
+            管理
+            <span className="caret">
+              <Icon name="down" />
+            </span>
+          </button>
+        )}
+        {historyOn && historyTasks.length > 0 && (
+          <button
+            type="button"
+            className="tab-clear bad-hover"
+            onClick={(e) => {
+              e.stopPropagation();
+              onClearHistory();
+            }}
+          >
+            清空历史
+          </button>
+        )}
       </div>
 
       {historyOn && (
@@ -130,10 +197,7 @@ export const TaskList: React.FC<TaskListProps> = ({
                   <path d="M12 7.8v4.4l3 1.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
               ) : (
-                <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
-                  <rect x="2.75" y="4.5" width="18.5" height="15" rx="4.5" stroke="currentColor" strokeWidth="1.8" />
-                  <path d="M10.2 9.45c0-.66.72-1.06 1.28-.72l4.2 2.55c.54.33.54 1.11 0 1.44l-4.2 2.55c-.56.34-1.28-.06-1.28-.72v-5.1z" fill="currentColor" />
-                </svg>
+                <Icon name="video" />
               )}
             </div>
             <p className="small">
@@ -167,7 +231,7 @@ export const TaskList: React.FC<TaskListProps> = ({
               >
                 <div className="row task-head">
                   <span className={`file-badge ${isAudio ? 'audio' : ext}`}>
-                    <Icon name={isAudio ? 'audio' : 'file'} />
+                    <Icon name={isAudio ? 'audio' : 'video'} />
                   </span>
                   <div className="od-field grow">
                     <b className="od-truncate" title={t.fileName}>
@@ -216,12 +280,20 @@ export const TaskList: React.FC<TaskListProps> = ({
                           ? `${t.charCount.toLocaleString()} 字`
                           : t.state === 'wait'
                             ? '等待处理'
-                            : t.state === 'error'
-                              ? t.errorMessage ?? '出错'
-                              : ''}
+                            : t.state === 'paused'
+                              ? t.totalSegments > 0
+                                ? `${t.doneSegments}/${t.totalSegments} 段`
+                                : `${pct}%`
+                              : t.state === 'cancel'
+                                ? t.cacheDir
+                                  ? '已保留缓存'
+                                  : '可重新开始'
+                                : t.state === 'error'
+                                  ? '点击重试'
+                                  : ''}
                     </span>
                   </div>
-                  {busy && (
+                  {(busy || t.state === 'paused') && (
                     <div className="track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
                       <span style={{ transform: `scaleX(${pct / 100})` }} />
                     </div>
@@ -230,27 +302,117 @@ export const TaskList: React.FC<TaskListProps> = ({
 
                 <div className="quick" onClick={(e) => e.stopPropagation()}>
                   {!historyOn && t.state === 'wait' && (
-                    <button type="button" title="置顶" aria-label="置顶" onClick={() => onPrioritize(t)}>
-                      <Icon name="top" />
-                    </button>
+                    <>
+                      <button type="button" title="置顶" aria-label="置顶" onClick={() => onPrioritize(t)}>
+                        <Icon name="top" />
+                      </button>
+                      <button type="button" title="取消任务" aria-label="取消任务" onClick={() => onCancel(t)}>
+                        <Icon name="close" />
+                      </button>
+                      <button type="button" className="bad" title="移出队列" aria-label="移出队列" onClick={() => onDelete(t)}>
+                        <Icon name="bin" />
+                      </button>
+                    </>
                   )}
-                  {!historyOn && (busy || t.state === 'wait') && (
-                    <button type="button" title="取消任务" aria-label="取消任务" onClick={() => onCancel(t)}>
-                      <Icon name="close" />
-                    </button>
+                  {!historyOn && busy && (
+                    <>
+                      <button type="button" title="暂停转录" aria-label="暂停转录" onClick={() => onPauseResume(t)}>
+                        <Icon name="pause" />
+                      </button>
+                      <button type="button" title="取消任务" aria-label="取消任务" onClick={() => onCancel(t)}>
+                        <Icon name="close" />
+                      </button>
+                    </>
                   )}
-                  <button type="button" title="热词重跑" aria-label="热词重跑" onClick={() => onRerun(t)}>
-                    <Icon name="redo" />
-                  </button>
-                  <button type="button" title="打开目录" aria-label="打开目录" onClick={() => onOpenFolder(t)}>
-                    <Icon name="folder" />
-                  </button>
+                  {!historyOn && t.state === 'paused' && (
+                    <>
+                      <button type="button" title="继续转录" aria-label="继续转录" onClick={() => onPauseResume(t)}>
+                        <Icon name="start" />
+                      </button>
+                      <button type="button" title="取消任务" aria-label="取消任务" onClick={() => onCancel(t)}>
+                        <Icon name="close" />
+                      </button>
+                      <button type="button" className="bad" title="删除任务" aria-label="删除任务" onClick={() => onDelete(t)}>
+                        <Icon name="bin" />
+                      </button>
+                    </>
+                  )}
+                  {!historyOn && (t.state === 'cancel' || t.state === 'error') && (
+                    <>
+                      <button
+                        type="button"
+                        title={t.state === 'error' ? '重试任务' : '重新开始'}
+                        aria-label={t.state === 'error' ? '重试任务' : '重新开始'}
+                        onClick={() => onRequeue(t)}
+                      >
+                        <Icon name="redo" />
+                      </button>
+                      <button type="button" className="bad" title="移出队列" aria-label="移出队列" onClick={() => onDelete(t)}>
+                        <Icon name="bin" />
+                      </button>
+                    </>
+                  )}
+                  {(historyOn || t.state === 'done') && (
+                    <>
+                      <button type="button" title="热词重跑" aria-label="热词重跑" onClick={() => onRerun(t)}>
+                        <Icon name="redo" />
+                      </button>
+                      <button type="button" title="打开目录" aria-label="打开目录" onClick={() => onOpenFolder(t)}>
+                        <Icon name="folder" />
+                      </button>
+                      <button type="button" className="bad" title="删除记录" aria-label="删除记录" onClick={() => onDelete(t)}>
+                        <Icon name="bin" />
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             );
           })
         )}
       </section>
+
+      {manageMenu && (
+        <div
+          className="popup menu"
+          style={{ left: Math.max(8, manageMenu.x), top: Math.max(8, manageMenu.y) }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            disabled={startableCount === 0}
+            onClick={() => { setManageMenu(null); onStartAll(); }}
+          >
+            <Icon name="start" />
+            全部开始 ({startableCount})
+          </button>
+          <button
+            type="button"
+            disabled={cancellableCount === 0}
+            onClick={() => { setManageMenu(null); onCancelAll(); }}
+          >
+            <Icon name="close" />
+            全部取消 ({cancellableCount})
+          </button>
+          <div className="menu-sep" />
+          <button
+            type="button"
+            disabled={stoppedCount === 0}
+            onClick={() => { setManageMenu(null); onClearStopped(); }}
+          >
+            <Icon name="bin" />
+            清除已取消 / 失败 ({stoppedCount})
+          </button>
+          <button
+            type="button"
+            className="bad"
+            onClick={() => { setManageMenu(null); onClearQueue(); }}
+          >
+            <Icon name="bin" />
+            清空当前队列 ({queueTasks.length})
+          </button>
+        </div>
+      )}
 
       {menuTask && (
         <div
@@ -264,40 +426,63 @@ export const TaskList: React.FC<TaskListProps> = ({
               置顶队列
             </button>
           )}
-          <button type="button" onClick={() => { onRerun(menuTask.task); setMenuTask(null); }}>
-            <Icon name="redo" />
-            热词重跑
-          </button>
-          <button type="button" onClick={() => { onOpenFolder(menuTask.task); setMenuTask(null); }}>
-            <Icon name="folder" />
-            打开所在目录
-          </button>
-          {!menuTask.task.isArchived && (menuTask.task.state === 'done' || menuTask.task.state === 'cancel' || menuTask.task.state === 'error') && (
-            <button type="button" onClick={() => { onArchive(menuTask.task, true); setMenuTask(null); }}>
-              <Icon name="save" />
-              移入历史记录
+          {!menuTask.task.isArchived && isActive(menuTask.task) && (
+            <button type="button" onClick={() => { onPauseResume(menuTask.task); setMenuTask(null); }}>
+              <Icon name="pause" />
+              暂停转录
             </button>
           )}
-          {menuTask.task.isArchived && (
-            <button type="button" onClick={() => { onArchive(menuTask.task, false); setMenuTask(null); }}>
-              <Icon name="top" />
-              移回当前队列
+          {!menuTask.task.isArchived && menuTask.task.state === 'paused' && (
+            <button type="button" onClick={() => { onPauseResume(menuTask.task); setMenuTask(null); }}>
+              <Icon name="start" />
+              继续转录
             </button>
           )}
-          {!menuTask.task.isArchived && (isActive(menuTask.task) || menuTask.task.state === 'wait') && (
+          {!menuTask.task.isArchived && (menuTask.task.state === 'cancel' || menuTask.task.state === 'error') && (
+            <button type="button" onClick={() => { onRequeue(menuTask.task); setMenuTask(null); }}>
+              <Icon name="redo" />
+              {menuTask.task.state === 'error' ? '重试任务' : '重新开始'}
+            </button>
+          )}
+          {!menuTask.task.isArchived && (isActive(menuTask.task) || menuTask.task.state === 'wait' || menuTask.task.state === 'paused') && (
             <button type="button" onClick={() => { onCancel(menuTask.task); setMenuTask(null); }}>
               <Icon name="close" />
               取消任务
             </button>
           )}
-          <button
-            type="button"
-            className="bad"
-            onClick={() => { onDelete(menuTask.task); setMenuTask(null); }}
-          >
-            <Icon name="bin" />
-            删除记录
+          {(menuTask.task.isArchived || menuTask.task.state === 'done') && (
+            <button type="button" onClick={() => { onRerun(menuTask.task); setMenuTask(null); }}>
+              <Icon name="redo" />
+              热词重跑
+            </button>
+          )}
+          <button type="button" onClick={() => { onOpenFolder(menuTask.task); setMenuTask(null); }}>
+            <Icon name="folder" />
+            打开所在目录
           </button>
+          {!menuTask.task.isArchived && menuTask.task.state === 'done' && (
+            <button type="button" onClick={() => { onArchive(menuTask.task, true); setMenuTask(null); }}>
+              <Icon name="save" />
+              移入历史记录
+            </button>
+          )}
+          {!isActive(menuTask.task) && (
+            <>
+              <div className="menu-sep" />
+              <button
+                type="button"
+                className="bad"
+                onClick={() => { onDelete(menuTask.task); setMenuTask(null); }}
+              >
+                <Icon name="bin" />
+                {menuTask.task.isArchived || menuTask.task.state === 'done'
+                  ? '删除记录'
+                  : menuTask.task.state === 'paused'
+                    ? '删除任务'
+                    : '移出队列'}
+              </button>
+            </>
+          )}
         </div>
       )}
     </>

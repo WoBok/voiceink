@@ -160,18 +160,26 @@ fn parse_ffmpeg_duration_ms(stderr: &str) -> Option<i64> {
     Some(((h * 3600.0 + m * 60.0 + s) * 1000.0).round() as i64)
 }
 
+#[derive(Debug)]
+pub enum AudioExtractError {
+    Cancelled,
+    Failed(String),
+}
+
 pub async fn extract_audio_wav<F>(
     ffmpeg_exe: &str,
     input: &Path,
     output_wav: &Path,
     duration_ms: i64,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_progress: F,
-) -> Result<(), String>
+) -> Result<(), AudioExtractError>
 where
     F: Fn(u8) + Send,
 {
     if let Some(parent) = output_wav.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {}", e))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| AudioExtractError::Failed(format!("创建缓存目录失败: {}", e)))?;
     }
 
     let mut cmd = tokio::process::Command::new(ffmpeg_exe);
@@ -196,29 +204,56 @@ where
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动 FFmpeg 失败: {}", e))?;
+        .map_err(|e| AudioExtractError::Failed(format!("启动 FFmpeg 失败: {}", e)))?;
 
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(val) = line.strip_prefix("out_time_us=") {
-                if duration_ms > 0 {
-                    if let Ok(us) = val.trim().parse::<i64>() {
-                        let pct = ((us as f64) / (duration_ms as f64 * 1000.0) * 100.0)
-                            .clamp(0.0, 99.0) as u8;
-                        on_progress(pct);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = fs::remove_file(output_wav);
+                    return Err(AudioExtractError::Cancelled);
+                }
+                res = lines.next_line() => {
+                    match res {
+                        Ok(Some(line)) => {
+                            if let Some(val) = line.strip_prefix("out_time_us=") {
+                                if duration_ms > 0 {
+                                    if let Ok(us) = val.trim().parse::<i64>() {
+                                        let pct = ((us as f64) / (duration_ms as f64 * 1000.0) * 100.0)
+                                            .clamp(0.0, 99.0) as u8;
+                                        on_progress(pct);
+                                    }
+                                }
+                            }
+                        }
+                        _ => break,
                     }
                 }
             }
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("等待 FFmpeg 退出失败: {}", e))?;
+    let status = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = fs::remove_file(output_wav);
+            return Err(AudioExtractError::Cancelled);
+        }
+        res = child.wait() => {
+            res.map_err(|e| AudioExtractError::Failed(format!("等待 FFmpeg 退出失败: {}", e)))?
+        }
+    };
     if !status.success() {
-        return Err(format!("FFmpeg 抽音失败（退出码 {:?}）", status.code()));
+        return Err(AudioExtractError::Failed(format!(
+            "FFmpeg 抽音失败（退出码 {:?}）",
+            status.code()
+        )));
     }
     on_progress(100);
     Ok(())
