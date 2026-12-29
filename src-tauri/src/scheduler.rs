@@ -147,8 +147,11 @@ impl AppState {
 
         spawn_event_pump(app.clone(), event_rx);
 
-        // Ping handshake
-        if let Err(err) = worker.call("ping", json!({})).await {
+        // Ping handshake (accommodates cold-start ML module pre-imports in worker)
+        if let Err(err) = worker
+            .call_with_timeout("ping", json!({}), Duration::from_secs(60))
+            .await
+        {
             worker.shutdown().await;
             let msg = format!("Worker 握手失败：{}", err.message);
             self.emit_model_state(app, "error", &msg, 0).await;
@@ -157,13 +160,14 @@ impl AppState {
 
         // Load models
         let load_res = worker
-            .call(
+            .call_with_timeout(
                 "load_models",
                 json!({
                     "asr_repo_dir": asr_dir,
                     "vad_repo_dir": vad_dir,
                     "device": "cuda:0"
                 }),
+                Duration::from_secs(180),
             )
             .await;
 
@@ -540,6 +544,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let db = state.db.lock().await;
             let _ = db.update_task_waveform_and_cache(&task_id, duration_ms, &wf, &cache_str);
         }
+        let _ = app.emit(
+            "task-progress",
+            json!({ "taskId": task_id, "state": "audio", "progress": 100 }),
+        );
         let _ = app.emit(
             "task-waveform",
             json!({ "taskId": task_id, "durationMs": duration_ms, "waveform": wf }),

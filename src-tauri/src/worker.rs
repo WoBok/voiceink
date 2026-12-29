@@ -168,26 +168,42 @@ impl WorkerClient {
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        // Spawn stderr log task
+        // Spawn stderr log task (byte-safe so non-UTF8 output never kills logging)
         tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
             let log_path = worker_log_path();
             if let Some(parent) = log_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                    let _ = writeln!(f, "[{}] {}", ts, line);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                            let _ = writeln!(f, "[{}] {}", ts, trimmed);
+                        }
+                    }
                 }
             }
         });
 
-        // Spawn stdout NDJSON reader task
+        // Spawn stdout NDJSON reader task (byte-safe)
         let pending_clone = Arc::clone(&pending);
         tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&buf);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -298,6 +314,22 @@ impl WorkerClient {
                 detail: String::new(),
             })
         })
+    }
+
+    pub async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        match tokio::time::timeout(timeout, self.call(method, params)).await {
+            Ok(res) => res,
+            Err(_) => Err(RpcError {
+                code: "TIMEOUT".to_string(),
+                message: format!("{} 调用超时（>{}s）", method, timeout.as_secs()),
+                detail: String::new(),
+            }),
+        }
     }
 
     pub async fn is_alive(&self) -> bool {

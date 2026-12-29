@@ -67,6 +67,7 @@ export const App: React.FC = () => {
   const [historyQuery, setHistoryQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [segments, setSegments] = useState<SegmentRecord[]>([]);
+  const [audioProgressMap, setAudioProgressMap] = useState<Record<string, number>>({});
 
   const [maximized, setMaximized] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -215,6 +216,17 @@ export const App: React.FC = () => {
         if (e.payload.length > 0) {
           setHistoryOn(false);
           setSelectedId(e.payload[0].id);
+        }
+      }),
+    );
+    unlisteners.push(
+      listen<{ taskId: string; state?: string; progress?: number }>('task-progress', (e) => {
+        const { taskId, progress } = e.payload;
+        if (typeof progress === 'number') {
+          setAudioProgressMap((prev) => ({
+            ...prev,
+            [taskId]: Math.max(0, Math.min(100, Math.round(progress))),
+          }));
         }
       }),
     );
@@ -413,6 +425,7 @@ export const App: React.FC = () => {
             historyOn={historyOn}
             selectedId={selectedId}
             historyQuery={historyQuery}
+            audioProgressMap={audioProgressMap}
             onTabChange={(h) => setHistoryOn(h)}
             onHistoryQueryChange={setHistoryQuery}
             onSelect={setSelectedId}
@@ -450,6 +463,7 @@ export const App: React.FC = () => {
         <ResultPane
           task={currentTask}
           segments={segments}
+          audioProgress={currentTask ? (audioProgressMap[currentTask.id] ?? 0) : 0}
           globalHotwords={config.globalHotwords}
           onUpdateSegment={async (idx, text) => {
             if (!currentTask) return;

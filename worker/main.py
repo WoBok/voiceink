@@ -288,12 +288,12 @@ def _worker_loop() -> None:
             send_err(req_id, "UNKNOWN", str(exc), traceback.format_exc())
 
 
-def main() -> int:
-    worker_thread = threading.Thread(target=_worker_loop, name="voiceink-worker", daemon=True)
-    worker_thread.start()
-
+def _stdin_loop() -> None:
     try:
-        for raw_line in sys.stdin:
+        while True:
+            raw_line = sys.stdin.readline()
+            if not raw_line:
+                break
             line = raw_line.strip()
             if not line:
                 continue
@@ -333,12 +333,39 @@ def main() -> int:
                 break
             else:
                 _TASK_QUEUE.put(req)
+    except Exception as exc:
+        sys.stderr.write(f"[worker] stdin loop error: {exc}\n")
+        sys.stderr.flush()
+    finally:
+        _SHUTDOWN_EVENT.set()
+        _ACTIVE_CANCEL_EVENT.set()
+        _TASK_QUEUE.put(None)
+
+
+def _preload_ml_modules() -> None:
+    # On Windows, importing numpy/torch while another thread holds a pending
+    # synchronous ReadFile on stdin deadlocks inside CRT/DLL initialization.
+    # Pre-import heavy native modules on the main thread before starting stdin reader.
+    for mod in ("numpy", "torch", "soundfile", "transformers", "funasr"):
+        try:
+            __import__(mod)
+        except Exception:
+            pass
+
+
+def main() -> int:
+    _preload_ml_modules()
+    # Read stdin on a daemon thread and execute torch/numpy/funasr on the MAIN thread.
+    reader_thread = threading.Thread(target=_stdin_loop, name="voiceink-stdin", daemon=True)
+    reader_thread.start()
+
+    try:
+        _worker_loop()
     except KeyboardInterrupt:
         _SHUTDOWN_EVENT.set()
         _ACTIVE_CANCEL_EVENT.set()
 
-    _TASK_QUEUE.put(None)
-    worker_thread.join(timeout=2.0)
+    reader_thread.join(timeout=1.0)
     return 0
 
 

@@ -9,6 +9,7 @@ import { renderStateTag } from './TaskList';
 interface ResultPaneProps {
   task: TaskRecord | null;
   segments: SegmentRecord[];
+  audioProgress: number;
   globalHotwords: string;
   onUpdateSegment: (idx: number, text: string) => void;
   onPauseResume: (task: TaskRecord) => void;
@@ -31,6 +32,7 @@ function highlightText(text: string, query: string): React.ReactNode {
 export const ResultPane: React.FC<ResultPaneProps> = ({
   task,
   segments,
+  audioProgress,
   globalHotwords,
   onUpdateSegment,
   onPauseResume,
@@ -110,7 +112,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
         : task.state === 'vad'
           ? 12
           : task.state === 'audio'
-            ? 6
+            ? audioProgress
             : 0;
 
   const plainFullText = paragraphs

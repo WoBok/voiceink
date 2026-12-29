@@ -10,6 +10,7 @@ interface TaskListProps {
   historyOn: boolean;
   selectedId: string | null;
   historyQuery: string;
+  audioProgressMap: Record<string, number>;
   onTabChange: (history: boolean) => void;
   onHistoryQueryChange: (q: string) => void;
   onSelect: (id: string) => void;
@@ -23,13 +24,13 @@ interface TaskListProps {
 
 const isActive = (t: TaskRecord) => t.state === 'audio' || t.state === 'vad' || t.state === 'asr';
 
-function taskPercent(t: TaskRecord): number {
+function taskPercent(t: TaskRecord, audioProgress = 0): number {
   if (t.state === 'done') return 100;
   if (t.state === 'asr' && t.totalSegments > 0) {
     return Math.min(99, Math.round((t.doneSegments / t.totalSegments) * 100));
   }
   if (t.state === 'vad') return 12;
-  if (t.state === 'audio') return 6;
+  if (t.state === 'audio') return audioProgress;
   return 0;
 }
 
@@ -60,6 +61,7 @@ export const TaskList: React.FC<TaskListProps> = ({
   historyOn,
   selectedId,
   historyQuery,
+  audioProgressMap,
   onTabChange,
   onHistoryQueryChange,
   onSelect,
@@ -147,7 +149,7 @@ export const TaskList: React.FC<TaskListProps> = ({
             const ext = fileExt(t.fileName);
             const isAudio = AUDIO_EXTENSIONS.includes(ext);
             const busy = isActive(t);
-            const pct = taskPercent(t);
+            const pct = taskPercent(t, audioProgressMap[t.id] ?? 0);
             return (
               <div
                 key={t.id}

@@ -6,7 +6,47 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
 from typing import Any, Callable
+
+
+@contextmanager
+def _skip_random_init():
+    """Skip expensive CPU random weight initialization that is immediately
+    overwritten when FunASR loads model.pt (~42s -> ~0.6s on Qwen3-0.6B)."""
+    ctx = None
+    try:
+        from transformers import initialization as _ti
+
+        ctx = _ti.no_init_weights()
+    except Exception:
+        ctx = None
+
+    if ctx is not None:
+        with ctx:
+            yield
+        return
+
+    import torch
+
+    saved = {}
+    for name in (
+        "kaiming_uniform_",
+        "kaiming_normal_",
+        "xavier_uniform_",
+        "xavier_normal_",
+        "normal_",
+        "uniform_",
+    ):
+        fn = getattr(torch.nn.init, name, None)
+        if fn is not None:
+            saved[name] = fn
+            setattr(torch.nn.init, name, lambda tensor, *a, **kw: tensor)
+    try:
+        yield
+    finally:
+        for name, fn in saved.items():
+            setattr(torch.nn.init, name, fn)
 
 
 _TAG_RE = re.compile(r"<\|[^|>]+\|>")
@@ -47,22 +87,36 @@ class AsrRunner:
         return self._model is not None
 
     def load(self, asr_repo_dir: str, device: str = "cuda:0") -> None:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
         from funasr import AutoModel
 
         self._device = device
         self._repo_dir = asr_repo_dir
 
+        model_py = os.path.join(asr_repo_dir, "model.py")
         kwargs: dict[str, Any] = {
             "model": asr_repo_dir,
-            "trust_remote_code": True,
             "device": device,
             "disable_update": True,
         }
-        model_py = os.path.join(asr_repo_dir, "model.py")
         if os.path.isfile(model_py):
+            kwargs["trust_remote_code"] = True
             kwargs["remote_code"] = model_py
+        else:
+            kwargs["trust_remote_code"] = False
 
-        self._model = AutoModel(**kwargs)
+        # Fun-ASR-Nano-2512/config.yaml references relative `init_param_path: Qwen3-0.6B`;
+        # chdir into the repo directory so transformers resolves local files offline instead
+        # of hanging on huggingface.co network requests.
+        prev_cwd = os.getcwd()
+        os.chdir(asr_repo_dir)
+        try:
+            with _skip_random_init():
+                self._model = AutoModel(**kwargs)
+        finally:
+            os.chdir(prev_cwd)
 
     def _generate_paths(
         self,
