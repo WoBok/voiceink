@@ -1687,6 +1687,25 @@ pre {
   font-size: var(--tiny);
 }
 
+.model-card-side .dl-progress-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  font-size: var(--tiny);
+  color: var(--strong);
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--blue) 35%, var(--line));
+  font-variant-numeric: tabular-nums;
+}
+
+.model-card-side .dl-progress-btn .od-icon {
+  --od-icon-size: 13px;
+}
+
+.model-card-track {
+  height: 4px;
+  margin-top: 4px;
+}
+
 .model-foot {
   padding-top: 8px;
   border-top: 1px solid var(--line);

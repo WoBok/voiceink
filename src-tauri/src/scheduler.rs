@@ -136,13 +136,23 @@ impl AppState {
 
         let active_id = self.active_task_id.lock().await.clone();
         if let Some(tid) = active_id {
+            // Immediately mark task paused in DB and notify UI before tearing down worker
+            {
+                let db = self.db.lock().await;
+                if let Ok(Some(task)) = db.get_task(&tid) {
+                    if !matches!(task.state.as_str(), "cancel" | "done") {
+                        let _ = db.update_task_state(&tid, "paused", None, None);
+                        let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                    }
+                }
+            }
             self.abort_active_task(&tid).await;
             if let Some(w) = self.worker.lock().await.clone() {
                 let _ = tokio::time::timeout(Duration::from_secs(3), w.flush_events()).await;
             }
             let db = self.db.lock().await;
             if let Ok(Some(task)) = db.get_task(&tid) {
-                if task.state != "cancel" && task.state != "done" {
+                if !matches!(task.state.as_str(), "cancel" | "done") {
                     let _ = db.update_task_state(&tid, "paused", None, None);
                     let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
                 }
@@ -185,9 +195,18 @@ impl AppState {
             let prev_status = self.model_state.lock().await.status.clone();
             let was_loaded = matches!(prev_status.as_str(), "ready" | "loading");
 
-            // Pause any active task and flush completed batches before terminating old worker
+            // Pause any active task immediately and flush completed batches before terminating old worker
             let active_id = self.active_task_id.lock().await.clone();
             if let Some(tid) = active_id {
+                {
+                    let db = self.db.lock().await;
+                    if let Ok(Some(task)) = db.get_task(&tid) {
+                        if !matches!(task.state.as_str(), "cancel" | "done") {
+                            let _ = db.update_task_state(&tid, "paused", None, None);
+                            let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                        }
+                    }
+                }
                 self.abort_active_task(&tid).await;
                 if let Some(w) = self.worker.lock().await.clone() {
                     let _ = tokio::time::timeout(Duration::from_secs(3), w.flush_events()).await;
@@ -609,6 +628,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         let done = db
                             .insert_segments_batch(&tid, &batch_records, elapsed_ms)
                             .unwrap_or(0);
+                        let current_state = task_row.state.clone();
                         drop(db);
 
                         state.touch_last_used().await;
@@ -616,6 +636,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                             "task-asr-batch",
                             json!({
                                 "taskId": tid,
+                                "state": current_state,
                                 "items": batch_records,
                                 "doneSegments": done,
                                 "oomFallback": oom_fallback

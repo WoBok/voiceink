@@ -5,6 +5,7 @@ import type {
   AppConfig,
   BatchProfile,
   CloseBehavior,
+  DownloadProgressPayload,
   ExportFormat,
   LoadPolicy,
   ModelId,
@@ -19,6 +20,9 @@ interface SettingsDrawerProps {
   config: AppConfig;
   preflight: PreflightReport | null;
   checking: boolean;
+  downloading: boolean;
+  downloadRepos: string[];
+  dlProgress: Record<string, DownloadProgressPayload>;
   onSave: (next: AppConfig) => Promise<void>;
   onDownloadModel: (modelId: ModelId) => void;
   onRedetect: () => void;
@@ -29,6 +33,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   config,
   preflight,
   checking,
+  downloading,
+  downloadRepos,
+  dlProgress,
   onSave,
   onDownloadModel,
   onRedetect,
@@ -156,6 +163,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 {MODEL_LIST.map((m) => {
                   const isCur = draft.modelId === m.id;
                   const dl = isModelReady(m.id);
+                  const isDownloadingThis = downloading && downloadRepos.includes(m.repoId);
+                  const dlPct = Math.round(dlProgress[m.repoId]?.percent ?? 0);
                   return (
                     <div
                       key={m.id}
@@ -165,13 +174,13 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                       aria-pressed={isCur}
                       onClick={() => {
                         if (dl) setDraft((prev) => ({ ...prev, modelId: m.id }));
-                        else onDownloadModel(m.id);
+                        else if (isDownloadingThis || !downloading) onDownloadModel(m.id);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           if (dl) setDraft((prev) => ({ ...prev, modelId: m.id }));
-                          else onDownloadModel(m.id);
+                          else if (isDownloadingThis || !downloading) onDownloadModel(m.id);
                         }
                       }}
                     >
@@ -188,6 +197,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                           <span>·</span>
                           <span>{m.sizeLabel}</span>
                         </div>
+                        {isDownloadingThis && (
+                          <div className="track model-card-track" role="progressbar" aria-valuenow={dlPct} aria-valuemin={0} aria-valuemax={100}>
+                            <span style={{ transform: `scaleX(${dlPct / 100})` }} />
+                          </div>
+                        )}
                       </div>
                       <div className="model-card-side">
                         {dl ? (
@@ -199,10 +213,24 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                           ) : (
                             <span>已下载</span>
                           )
+                        ) : isDownloadingThis ? (
+                          <button
+                            type="button"
+                            className="outline dl-progress-btn"
+                            title="点击查看下载进度"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDownloadModel(m.id);
+                            }}
+                          >
+                            <Icon name="spin" />
+                            下载中 {dlPct}%
+                          </button>
                         ) : (
                           <button
                             type="button"
                             className="outline dl-btn"
+                            disabled={downloading}
                             onClick={(e) => {
                               e.stopPropagation();
                               onDownloadModel(m.id);

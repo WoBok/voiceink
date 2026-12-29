@@ -299,14 +299,26 @@ export const App: React.FC = () => {
       }),
     );
     unlisteners.push(
-      listen<{ taskId: string; items: SegmentRecord[]; doneSegments: number; oomFallback?: boolean }>(
+      listen<{ taskId: string; state?: string; items: SegmentRecord[]; doneSegments: number; oomFallback?: boolean }>(
         'task-asr-batch',
         (e) => {
-          const { taskId, items, doneSegments, oomFallback } = e.payload;
+          const { taskId, state: batchState, items, doneSegments, oomFallback } = e.payload;
           setQueueTasks((prev) =>
-            prev.map((t) =>
-              t.id === taskId ? { ...t, doneSegments, state: 'asr' } : t,
-            ),
+            prev.map((t) => {
+              if (t.id !== taskId) return t;
+              const keepState =
+                t.state === 'paused' ||
+                t.state === 'cancel' ||
+                t.state === 'done' ||
+                batchState === 'paused' ||
+                batchState === 'cancel' ||
+                batchState === 'done';
+              return {
+                ...t,
+                doneSegments,
+                state: keepState ? t.state : 'asr',
+              };
+            }),
           );
           if (selectedIdRef.current === taskId && items.length > 0) {
             setSegments((prev) => {
@@ -422,7 +434,15 @@ export const App: React.FC = () => {
 
   const handleToggleMemory = async () => {
     if (modelState.status === 'ready') {
+      setQueueTasks((prev) =>
+        prev.map((t) =>
+          t.state === 'audio' || t.state === 'vad' || t.state === 'asr'
+            ? { ...t, state: 'paused' }
+            : t,
+        ),
+      );
       await api.releaseVram();
+      await refreshLists(historyQuery);
       toast('显存已释放');
       return;
     }
@@ -453,12 +473,21 @@ export const App: React.FC = () => {
     Boolean(preflight?.models.availableModels?.find((m) => m.id === id)?.ready);
 
   const performSwitchModel = async (targetId: ModelId, pauseDownload: boolean) => {
+    // Optimistically reflect paused state immediately so UI never flickers "识别中" during reload
+    setQueueTasks((prev) =>
+      prev.map((t) =>
+        t.state === 'audio' || t.state === 'vad' || t.state === 'asr'
+          ? { ...t, state: 'paused' }
+          : t,
+      ),
+    );
     try {
       await api.switchModel(targetId, pauseDownload, pauseDownload);
       await refreshLists(historyQuery);
       const spec = getModelSpec(targetId);
       toast(pauseDownload ? `已暂停下载并切换至 ${spec.name}` : `已切换至 ${spec.name}`);
     } catch (e) {
+      await refreshLists(historyQuery);
       toast(String(e));
     }
   };
@@ -917,6 +946,9 @@ export const App: React.FC = () => {
           config={config}
           preflight={preflight}
           checking={checking}
+          downloading={downloading}
+          downloadRepos={modelState.downloadRepos}
+          dlProgress={dlProgress}
           onSave={async (next) => {
             const prevModel = config.modelId;
             await handleSaveConfig({ ...next, modelId: prevModel });

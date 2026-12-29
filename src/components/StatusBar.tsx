@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { MODEL_LIST, getModelSpec, repoDisplayName } from '../constants/models';
+import { MODEL_LIST, VAD_REPO_ID, getModelSpec, repoDisplayName } from '../constants/models';
 import type {
   AppConfig,
   DownloadProgressPayload,
@@ -237,7 +237,15 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           onClick={onToggleMemory}
         >
           <Icon name={loading ? 'spin' : ready ? 'eject' : 'bolt'} />
-          {ready ? '释放显存' : modelState.status === 'loading' ? '加载中' : '加载模型'}
+          {ready
+            ? '释放显存'
+            : modelState.status === 'loading'
+              ? '加载中'
+              : modelState.status === 'unloading'
+                ? '释放中'
+                : modelState.status === 'downloading'
+                  ? '下载中'
+                  : '加载模型'}
         </button>
 
         <span className="divider" />
@@ -299,6 +307,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             {MODEL_LIST.map((m) => {
               const isCur = config.modelId === m.id;
               const dl = isModelReady(m.id);
+              const isDownloadingThis = downloading && modelState.downloadRepos.includes(m.repoId);
+              const dlPct = Math.round(dlProgress[m.repoId]?.percent ?? 0);
               return (
                 <div
                   key={m.id}
@@ -309,14 +319,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                   onClick={() => {
                     setModelPopPos(null);
                     if (dl) onSwitchModel(m.id);
-                    else onDownloadModel(m.id);
+                    else if (isDownloadingThis || !downloading) onDownloadModel(m.id);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       setModelPopPos(null);
                       if (dl) onSwitchModel(m.id);
-                      else onDownloadModel(m.id);
+                      else if (isDownloadingThis || !downloading) onDownloadModel(m.id);
                     }
                   }}
                 >
@@ -333,6 +343,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                       <span>·</span>
                       <span>{m.sizeLabel}</span>
                     </div>
+                    {isDownloadingThis && (
+                      <div className="track model-card-track" role="progressbar" aria-valuenow={dlPct} aria-valuemin={0} aria-valuemax={100}>
+                        <span style={{ transform: `scaleX(${dlPct / 100})` }} />
+                      </div>
+                    )}
                   </div>
                   <div className="model-card-side">
                     {dl ? (
@@ -344,10 +359,25 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                       ) : (
                         <span>已下载</span>
                       )
+                    ) : isDownloadingThis ? (
+                      <button
+                        type="button"
+                        className="outline dl-progress-btn"
+                        title="点击查看下载进度"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setModelPopPos(null);
+                          onDownloadModel(m.id);
+                        }}
+                      >
+                        <Icon name="spin" />
+                        下载中 {dlPct}%
+                      </button>
                     ) : (
                       <button
                         type="button"
                         className="outline dl-btn"
+                        disabled={downloading}
                         onClick={(e) => {
                           e.stopPropagation();
                           setModelPopPos(null);
@@ -366,7 +396,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
 
           <div className="model-foot">
             <span>共用切片模型：fsmn-vad</span>
-            <span className={vadReady ? 'good' : 'muted'}>{vadReady ? '已就绪' : '待下载'}</span>
+            {downloading && modelState.downloadRepos.includes(VAD_REPO_ID) ? (
+              <span className="blue">下载中 {Math.round(dlProgress[VAD_REPO_ID]?.percent ?? 0)}%</span>
+            ) : (
+              <span className={vadReady ? 'good' : 'muted'}>{vadReady ? '已就绪' : '待下载'}</span>
+            )}
           </div>
         </div>
       )}
