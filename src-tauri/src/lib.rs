@@ -152,7 +152,7 @@ async fn switch_model(
     target_model_id: String,
     pause_download: bool,
     auto_load: Option<bool>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     state
         .switch_model(&app, target_model_id, pause_download, auto_load.unwrap_or(false))
         .await

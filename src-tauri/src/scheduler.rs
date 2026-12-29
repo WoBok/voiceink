@@ -175,15 +175,14 @@ impl AppState {
         target_model_id: String,
         pause_download: bool,
         auto_load_if_idle: bool,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let target_id = normalize_model_id(&target_model_id);
         let spec = get_model_spec(&target_id);
 
         let _guard = self.model_switch_lock.lock().await;
         *self.switching_model.lock().await = true;
-        self.model_generation.fetch_add(1, Ordering::SeqCst);
 
-        let result: Result<(), String> = async {
+        let result: Result<String, String> = async {
             let was_downloading = *self.download_active.lock().await;
             if was_downloading {
                 if !pause_download {
@@ -192,11 +191,72 @@ impl AppState {
                 self.pause_model_download(app).await;
             }
 
+            // Check if an active task is currently in Stage 1 (audio) or Stage 2 (vad).
+            // Neither stage depends on the ASR model, so defer the actual worker swap seamlessly
+            // until right before Stage 3 without interrupting extraction/segmentation.
+            let active_id = self.active_task_id.lock().await.clone();
+            let active_state = if let Some(ref tid) = active_id {
+                let db = self.db.lock().await;
+                db.get_task(tid).ok().flatten().map(|t| t.state)
+            } else {
+                None
+            };
+
+            if let (Some(tid), Some(st)) = (&active_id, active_state.as_deref()) {
+                if st == "audio" || st == "vad" {
+                    let saved = {
+                        let mut cm = self.config.lock().await;
+                        let mut next = cm.get();
+                        next.model_id = target_id.clone();
+                        cm.save(next)?
+                    };
+                    let _ = app.emit("config-updated", saved.clone());
+                    {
+                        let db = self.db.lock().await;
+                        let _ = db.update_task_model_id(tid, &target_id);
+                    }
+                    let _ = app.emit("task-updated", json!({ "taskId": tid, "modelId": target_id }));
+
+                    if st == "audio" {
+                        // Worker is idle during FFmpeg extraction; unload old model now if mismatched
+                        let loaded_mismatch = self.loaded_model_id.lock().await.as_deref() != Some(target_id.as_str());
+                        if loaded_mismatch {
+                            if let Some(old_worker) = self.worker.lock().await.take() {
+                                self.emit_model_state(app, "unloading", &format!("正在切换至 {}…", spec.name), 0).await;
+                                old_worker.shutdown().await;
+                            }
+                            *self.loaded_model_id.lock().await = None;
+                            self.emit_model_state(
+                                app,
+                                "idle",
+                                &format!("抽音完成后将加载 {}", spec.name),
+                                0,
+                            )
+                            .await;
+                        }
+                        return Ok("deferred_audio".to_string());
+                    }
+
+                    // st == "vad": keep worker alive until run_vad finishes, show immediate amber status
+                    self.emit_model_state(
+                        app,
+                        "loading",
+                        &format!("切片完成后将切换至 {}…", spec.name),
+                        0,
+                    )
+                    .await;
+                    return Ok("deferred_vad".to_string());
+                }
+            }
+
+            // Immediate amber feedback before any blocking teardown
+            self.model_generation.fetch_add(1, Ordering::SeqCst);
             let prev_status = self.model_state.lock().await.status.clone();
             let was_loaded = matches!(prev_status.as_str(), "ready" | "loading");
+            self.emit_model_state(app, "unloading", &format!("正在切换至 {}…", spec.name), 0)
+                .await;
 
-            // Pause any active task immediately and flush completed batches before terminating old worker
-            let active_id = self.active_task_id.lock().await.clone();
+            // Pause any active ASR task immediately before terminating old worker
             if let Some(tid) = active_id {
                 {
                     let db = self.db.lock().await;
@@ -209,29 +269,22 @@ impl AppState {
                 }
                 self.abort_active_task(&tid).await;
                 if let Some(w) = self.worker.lock().await.clone() {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), w.flush_events()).await;
-                }
-                let db = self.db.lock().await;
-                if let Ok(Some(task)) = db.get_task(&tid) {
-                    if !matches!(task.state.as_str(), "cancel" | "done") {
-                        let _ = db.update_task_state(&tid, "paused", None, None);
-                        let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
-                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), w.flush_events()).await;
                 }
             }
 
-            // Wait briefly for queue runner loop to exit so it doesn't grab a waiting task mid-switch
-            let wait_start = Instant::now();
-            while *self.queue_busy.lock().await && wait_start.elapsed() < Duration::from_secs(4) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-
-            // Tear down old worker completely to guarantee single-model VRAM isolation
+            // Shut down old worker FIRST so queue loop exits right away instead of deadlocking
             if let Some(old_worker) = self.worker.lock().await.take() {
-                self.emit_model_state(app, "unloading", "正在释放旧模型显存…", 0).await;
+                *self.loaded_model_id.lock().await = None;
                 old_worker.shutdown().await;
+            } else {
+                *self.loaded_model_id.lock().await = None;
             }
-            *self.loaded_model_id.lock().await = None;
+
+            let wait_start = Instant::now();
+            while *self.queue_busy.lock().await && wait_start.elapsed() < Duration::from_secs(2) {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
 
             // Persist new modelId in config.json
             let saved = {
@@ -244,12 +297,12 @@ impl AppState {
 
             let ready = !saved.models_dir.is_empty() && check_models_ready(&saved.models_dir, &target_id);
             if (was_loaded || auto_load_if_idle) && ready {
-                self.ensure_models_loaded(app).await.map(|_| ())
+                self.ensure_models_loaded(app).await?;
             } else {
                 let msg = format!("待机 · {} · 显存已释放", spec.name);
                 self.emit_model_state(app, "idle", &msg, 0).await;
-                Ok(())
             }
+            Ok("switched".to_string())
         }
         .await;
 
@@ -644,6 +697,20 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         );
                     }
                 }
+                "vad_progress" => {
+                    if let Some(tid) = ev.task_id.clone() {
+                        let pct = ev
+                            .data
+                            .get("percent")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            .min(100);
+                        let _ = app.emit(
+                            "task-progress",
+                            json!({ "taskId": tid, "state": "vad", "progress": pct }),
+                        );
+                    }
+                }
                 "download_progress" => {
                     let repo = ev.data.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let repos = state.active_download_repos.lock().await.clone();
@@ -751,6 +818,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let _ = db.update_task_state(&task_id, "audio", None, None);
         }
         let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
+        let _ = app.emit("task-progress", json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
 
         let src = PathBuf::from(&task.source_path);
         let probe = probe_media(&ffmpeg_exe, &src);
@@ -828,10 +896,16 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         );
     }
 
-    // Ensure Worker & models ready
+    // Ensure Worker & models ready (skip only if cancelled/paused while extracting audio)
+    if current_state_is_stopped_or_missing(app, &task_id).await {
+        return Ok(());
+    }
     let worker = match state.ensure_models_loaded(app).await {
         Ok(w) => w,
         Err(err) => {
+            if current_state_is_stopped_or_missing(app, &task_id).await {
+                return Ok(());
+            }
             let db = state.db.lock().await;
             let _ = db.update_task_state(&task_id, "paused", Some("ENV_ERROR"), Some(&err));
             let _ = app.emit(
@@ -867,6 +941,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let _ = db.update_task_state(&task_id, "vad", None, None);
         }
         let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
+        let _ = app.emit("task-progress", json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
 
         let vad_val = match worker
             .call(
@@ -881,7 +956,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         {
             Ok(v) => v,
             Err(err) => {
-                if err.code == "CANCELLED" {
+                if err.code == "CANCELLED"
+                    || *state.switching_model.lock().await
+                    || current_state_is_stopped_or_missing(app, &task_id).await
+                {
                     return Ok(());
                 }
                 fail_task(app, &task_id, &err.code, &err.message).await;
@@ -941,13 +1019,30 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         return Ok(());
     }
 
-    // Re-read config for latest active model before Stage 3
+    // Re-read config for latest active model before Stage 3.
+    // If the user switched models during Stage 1/2 (deferred swap), swap cleanly now before ASR.
     let active_cfg = {
         let mut cm = state.config.lock().await;
         cm.reload_if_changed(false).config
     };
     let active_model_id = normalize_model_id(&active_cfg.model_id);
     let active_spec = get_model_spec(&active_model_id);
+
+    let worker = match state.ensure_models_loaded(app).await {
+        Ok(w) => w,
+        Err(err) => {
+            if current_state_is_stopped_or_missing(app, &task_id).await {
+                return Ok(());
+            }
+            let db = state.db.lock().await;
+            let _ = db.update_task_state(&task_id, "paused", Some("ENV_ERROR"), Some(&err));
+            let _ = app.emit(
+                "task-updated",
+                json!({ "taskId": task_id, "state": "paused", "errorMessage": err }),
+            );
+            return Err(err);
+        }
+    };
 
     // Resume from next missing segment index
     let start_index = {

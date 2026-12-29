@@ -32,7 +32,7 @@ export const api = {
   pauseModelDownload: () =>
     invoke<void>('pause_model_download'),
   switchModel: (targetModelId: string, pauseDownload = false, autoLoad = false) =>
-    invoke<void>('switch_model', { targetModelId, pauseDownload, autoLoad }),
+    invoke<string>('switch_model', { targetModelId, pauseDownload, autoLoad }),
   listTasks: (archived: boolean, query?: string) =>
     invoke<TaskRecord[]>('list_tasks', { archived, query: query ?? null }),
   getTaskDetail: (taskId: string) =>

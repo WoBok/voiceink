@@ -194,11 +194,9 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
       ? 100
       : task.state === 'asr' && task.totalSegments > 0
         ? Math.round((task.doneSegments / task.totalSegments) * 100)
-        : task.state === 'vad'
-          ? 12
-          : task.state === 'audio'
-            ? audioProgress
-            : 0;
+        : task.state === 'vad' || task.state === 'audio'
+          ? audioProgress
+          : 0;
 
   const plainFullText = paragraphs
     .map(([, list]) => list.map((x) => x.displayText.trim()).filter(Boolean).join(''))

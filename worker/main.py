@@ -173,11 +173,22 @@ def _handle_run_vad(req_id: str, params: dict[str, Any]) -> None:
         return
 
     try:
-        segments = _VAD.run(wav_path, max_single_segment_ms=max_ms)
+        segments = _VAD.run(
+            wav_path,
+            max_single_segment_ms=max_ms,
+            is_cancelled=lambda: is_cancelled(task_id),
+            on_progress=lambda pct: emit_event("vad_progress", {"percent": pct}, task_id=task_id),
+        )
         if is_cancelled(task_id):
             send_err(req_id, "CANCELLED", "任务已取消")
             return
         send_ok(req_id, {"count": len(segments), "segments": segments})
+    except RuntimeError as exc:
+        if str(exc) == "CANCELLED":
+            send_err(req_id, "CANCELLED", "任务已取消")
+            return
+        code, message = _classify_exception(exc)
+        send_err(req_id, code, message, traceback.format_exc())
     except Exception as exc:
         code, message = _classify_exception(exc)
         send_err(req_id, code, message, traceback.format_exc())

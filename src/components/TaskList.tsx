@@ -33,13 +33,13 @@ interface TaskListProps {
 
 const isActive = (t: TaskRecord) => t.state === 'audio' || t.state === 'vad' || t.state === 'asr';
 
-function taskPercent(t: TaskRecord, audioProgress = 0): number {
+function taskPercent(t: TaskRecord, stageProgress = 0): number {
   if (t.state === 'done') return 100;
   if (t.state === 'asr' && t.totalSegments > 0) {
     return Math.min(99, Math.round((t.doneSegments / t.totalSegments) * 100));
   }
-  if (t.state === 'vad') return 12;
-  if (t.state === 'audio') return audioProgress;
+  if (t.state === 'vad') return stageProgress;
+  if (t.state === 'audio') return stageProgress;
   return 0;
 }
 

@@ -264,7 +264,11 @@ export const App: React.FC = () => {
       }),
     );
     unlisteners.push(
-      listen('task-updated', () => {
+      listen<{ taskId?: string; state?: string; progress?: number }>('task-updated', (e) => {
+        const { taskId, state, progress } = e.payload ?? {};
+        if (taskId && progress === 0 && (state === 'wait' || state === 'audio' || state === 'vad')) {
+          setAudioProgressMap((prev) => ({ ...prev, [taskId]: 0 }));
+        }
         refreshLists(historyQuery);
       }),
     );
@@ -472,20 +476,42 @@ export const App: React.FC = () => {
   const isModelReady = (id: ModelId) =>
     Boolean(preflight?.models.availableModels?.find((m) => m.id === id)?.ready);
 
-  const performSwitchModel = async (targetId: ModelId, pauseDownload: boolean) => {
-    // Optimistically reflect paused state immediately so UI never flickers "识别中" during reload
-    setQueueTasks((prev) =>
-      prev.map((t) =>
-        t.state === 'audio' || t.state === 'vad' || t.state === 'asr'
-          ? { ...t, state: 'paused' }
-          : t,
-      ),
-    );
+  const performSwitchModel = async (
+    targetId: ModelId,
+    pauseDownload: boolean,
+    modeHint: 'asr' | 'vad' | 'audio' | 'idle',
+  ) => {
+    const spec = getModelSpec(targetId);
+    // Provide instant feedback instead of leaving stale green indicator during unload/swap
+    if (modeHint === 'vad') {
+      setModelState((prev) => ({
+        ...prev,
+        status: 'loading',
+        message: `切片完成后将切换至 ${spec.name}…`,
+      }));
+    } else {
+      setModelState((prev) => ({
+        ...prev,
+        status: 'unloading',
+        message: `正在切换至 ${spec.name}…`,
+      }));
+    }
+    // Only mark ASR tasks paused optimistically; audio/vad tasks continue seamlessly
+    if (modeHint === 'asr') {
+      setQueueTasks((prev) =>
+        prev.map((t) => (t.state === 'asr' ? { ...t, state: 'paused' } : t)),
+      );
+    }
     try {
-      await api.switchModel(targetId, pauseDownload, pauseDownload);
+      const outcome = await api.switchModel(targetId, pauseDownload, pauseDownload);
       await refreshLists(historyQuery);
-      const spec = getModelSpec(targetId);
-      toast(pauseDownload ? `已暂停下载并切换至 ${spec.name}` : `已切换至 ${spec.name}`);
+      if (outcome === 'deferred_audio') {
+        toast(`已切换至 ${spec.name}，抽音完成后将使用新模型识别`);
+      } else if (outcome === 'deferred_vad') {
+        toast(`已切换至 ${spec.name}，切片完成后将自动切换并识别`);
+      } else {
+        toast(pauseDownload ? `已暂停下载并切换至 ${spec.name}` : `已切换至 ${spec.name}`);
+      }
     } catch (e) {
       await refreshLists(historyQuery);
       toast(String(e));
@@ -513,25 +539,25 @@ export const App: React.FC = () => {
         confirmLabel: '暂停下载并切换',
         onConfirm: async () => {
           setDownloading(false);
-          await performSwitchModel(targetId, true);
+          await performSwitchModel(targetId, true, 'idle');
         },
       });
       return;
     }
     if (targetId === config.modelId) return;
-    const hasRunning = queueTasks.some(
-      (t) => t.state === 'audio' || t.state === 'vad' || t.state === 'asr',
-    );
-    if (hasRunning) {
+    const activeAsr = queueTasks.some((t) => t.state === 'asr');
+    if (activeAsr) {
       setConfirmDialog({
         title: '切换识别模型',
         message: `当前任务正在转录，切换至 ${spec.name} 将暂停该任务并重启推理进程以释放显存。已识别进度将保留，新模型加载完成后保持暂停。`,
         confirmLabel: '暂停并切换',
-        onConfirm: () => performSwitchModel(targetId, false),
+        onConfirm: () => performSwitchModel(targetId, false, 'asr'),
       });
       return;
     }
-    void performSwitchModel(targetId, false);
+    const activeVad = queueTasks.some((t) => t.state === 'vad');
+    const activeAudio = queueTasks.some((t) => t.state === 'audio');
+    void performSwitchModel(targetId, false, activeVad ? 'vad' : activeAudio ? 'audio' : 'idle');
   };
 
   const handlePauseResume = async (t: TaskRecord) => {
@@ -554,6 +580,7 @@ export const App: React.FC = () => {
             onClick: async () => {
               setConfirmDialog(null);
               try {
+                setAudioProgressMap((prev) => ({ ...prev, [t.id]: 0 }));
                 await api.resumeTaskWithStrategy(t.id, 'rerun_new');
                 setSegments([]);
                 await refreshLists(historyQuery);
@@ -637,6 +664,7 @@ export const App: React.FC = () => {
 
   const handleRequeueTask = async (t: TaskRecord) => {
     try {
+      setAudioProgressMap((prev) => ({ ...prev, [t.id]: 0 }));
       const res = await api.requeueTask(t.id);
       setHistoryOn(false);
       setSelectedId(t.id);
