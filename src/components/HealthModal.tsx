@@ -96,19 +96,10 @@ export const HealthModal: React.FC<HealthModalProps> = ({
           </div>
 
           {missing && !checking && report && (
-            <div className="od-stack">
-              <small>
-                将修复提示词交给本地编程 Agent，修复完成后它会自动回写 config.json；回到这里点击「重新检测」即可闭环。
-              </small>
-              <button type="button" className="primary" onClick={handleCopyPrompt}>
-                <Icon name={copied ? 'check' : 'copy'} />
-                {copied ? '已复制修复提示词，可直接粘贴给 Agent' : '一键复制给 Agent 修复'}
-              </button>
-              <details>
-                <summary>查看完整 Markdown 修复提示词</summary>
-                <pre>{report.agentPrompt}</pre>
-              </details>
-            </div>
+            <button type="button" className="primary" onClick={handleCopyPrompt}>
+              <Icon name={copied ? 'check' : 'copy'} />
+              {copied ? '已复制修复提示词，可直接粘贴给 Agent' : '一键复制给 Agent 修复'}
+            </button>
           )}
 
           {!missing && !checking && (
