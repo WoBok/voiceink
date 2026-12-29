@@ -122,7 +122,17 @@ export const TaskList: React.FC<TaskListProps> = ({
         {items.length === 0 ? (
           <div className="empty">
             <div className="empty-emblem subtle" aria-hidden="true">
-              <Icon name="file" />
+              {historyOn ? (
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+                  <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.8" />
+                  <path d="M12 7.8v4.4l3 1.8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              ) : (
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+                  <rect x="2.75" y="4.5" width="18.5" height="15" rx="4.5" stroke="currentColor" strokeWidth="1.8" />
+                  <path d="M10.2 9.45c0-.66.72-1.06 1.28-.72l4.2 2.55c.54.33.54 1.11 0 1.44l-4.2 2.55c-.56.34-1.28-.06-1.28-.72v-5.1z" fill="currentColor" />
+                </svg>
+              )}
             </div>
             <p className="small">
               {historyOn

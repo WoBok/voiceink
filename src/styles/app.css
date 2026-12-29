@@ -860,17 +860,17 @@ mark.hit {
 }
 
 .empty-emblem.subtle {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
-  color: var(--strong);
-  background: var(--hover);
-  border: 1px solid var(--line);
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  color: var(--action);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tint) 75%, var(--paper)) 0%, var(--pressed) 100%);
+  border: 1px solid color-mix(in srgb, var(--dash) 55%, var(--line));
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--action) 10%, transparent);
 }
 
 .empty-emblem.subtle .od-icon {
-  --od-icon-size: 22px;
-  opacity: 0.78;
+  --od-icon-size: 26px;
 }
 
 .empty-emblem.hero {
