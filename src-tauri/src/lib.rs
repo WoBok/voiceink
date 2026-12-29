@@ -56,6 +56,10 @@ async fn save_config(
     };
     let _ = app.emit("config-updated", saved.clone());
 
+    if old.python_path != saved.python_path || old.ffmpeg_path != saved.ffmpeg_path {
+        state.clear_preflight_cache().await;
+    }
+
     if model_changed {
         let _ = state.switch_model(&app, target_model, false, saved.load_policy == "auto").await;
         return Ok(state.config.lock().await.get());
@@ -93,9 +97,12 @@ async fn run_preflight_check(
         }
         outcome.config
     };
-    tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
+    let cfg_for_cache = cfg.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
         .await
-        .map_err(|e| format!("环境探测失败: {}", e))
+        .map_err(|e| format!("环境探测失败: {}", e))?;
+    state.update_preflight_cache(&cfg_for_cache, &report).await;
+    Ok(report)
 }
 
 #[tauri::command]

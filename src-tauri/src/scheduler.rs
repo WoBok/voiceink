@@ -40,6 +40,36 @@ pub struct DownloadProgressPayload {
     pub message: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedPreflight {
+    pub python_path_cfg: String,
+    pub ffmpeg_path_cfg: String,
+    pub all_ok: bool,
+    pub resolved_python: Option<String>,
+}
+
+impl CachedPreflight {
+    pub fn from_report(cfg: &crate::config::AppConfig, report: &crate::preflight::PreflightReport) -> Self {
+        Self {
+            python_path_cfg: cfg.python_path.trim().to_string(),
+            ffmpeg_path_cfg: cfg.ffmpeg_path.trim().to_string(),
+            all_ok: report.all_ok,
+            resolved_python: report.tools.python_path.clone(),
+        }
+    }
+
+    pub fn matches_cfg(&self, python_path_cfg: &str, ffmpeg_path_cfg: &str) -> bool {
+        self.all_ok
+            && self.python_path_cfg == python_path_cfg.trim()
+            && self.ffmpeg_path_cfg == ffmpeg_path_cfg.trim()
+            && self
+                .resolved_python
+                .as_deref()
+                .map(|py| std::path::Path::new(py).is_file())
+                .unwrap_or(false)
+    }
+}
+
 pub struct AppState {
     pub config: Arc<Mutex<ConfigManager>>,
     pub db: Arc<Mutex<Database>>,
@@ -56,6 +86,7 @@ pub struct AppState {
     pub model_load_lock: Arc<Mutex<()>>,
     pub switching_model: Arc<Mutex<bool>>,
     pub model_generation: Arc<AtomicU64>,
+    pub cached_preflight: Arc<Mutex<Option<CachedPreflight>>>,
 }
 
 impl AppState {
@@ -84,7 +115,20 @@ impl AppState {
             model_load_lock: Arc::new(Mutex::new(())),
             switching_model: Arc::new(Mutex::new(false)),
             model_generation: Arc::new(AtomicU64::new(0)),
+            cached_preflight: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub async fn update_preflight_cache(
+        &self,
+        cfg: &crate::config::AppConfig,
+        report: &crate::preflight::PreflightReport,
+    ) {
+        *self.cached_preflight.lock().await = Some(CachedPreflight::from_report(cfg, report));
+    }
+
+    pub async fn clear_preflight_cache(&self) {
+        *self.cached_preflight.lock().await = None;
     }
 
     pub async fn abort_active_task(&self, task_id: &str) {
@@ -362,38 +406,86 @@ impl AppState {
 
         let gen = self.model_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
-            .await
-            .map_err(|e| format!("环境探测异常: {}", e))?;
-
-        if self.model_generation.load(Ordering::SeqCst) != gen {
-            return Err("模型切换已取消旧的加载请求。".to_string());
-        }
-
-        if !report.all_ok {
-            return Err("环境体检未全部通过，请先修复缺失依赖。".to_string());
-        }
-        if !report.models.ready {
-            return Err(format!("{} 权重尚未就绪，请先下载或选择已有模型目录。", spec.name));
-        }
-        let Some(python_exe) = report.tools.python_path.clone() else {
-            return Err("未找到可用的 Python 解释器。".to_string());
-        };
-        let Some(asr_dir) = report.models.asr_dir.clone() else {
-            return Err(format!("未找到 {} 模型目录。", spec.name));
-        };
-        let Some(vad_dir) = report.models.vad_dir.clone() else {
-            return Err("未找到 fsmn-vad 模型目录。".to_string());
-        };
-
         self.emit_model_state(app, "loading", &format!("正在加载 {}…", spec.name), 0).await;
 
-        let script = WorkerClient::locate_worker_script(app)?;
+        let restore_idle = |msg: &str| {
+            let m = msg.to_string();
+            async move {
+                if self.model_generation.load(Ordering::SeqCst) == gen {
+                    self.emit_model_state(app, "idle", &m, 0).await;
+                }
+            }
+        };
+
+        let idle_msg = format!("待机 · {} · 显存已释放", spec.name);
+        let cached = self.cached_preflight.lock().await.clone();
+        let (python_exe, asr_dir, vad_dir) = if let Some(c) = cached.filter(|c| c.matches_cfg(&cfg.python_path, &cfg.ffmpeg_path)) {
+            let py = c.resolved_python.unwrap();
+            let (models_status, _) = check_models(&cfg.models_dir, &target_id);
+            if !models_status.ready {
+                restore_idle(&idle_msg).await;
+                return Err(format!("{} 权重尚未就绪，请先下载或选择已有模型目录。", spec.name));
+            }
+            let Some(asr_dir) = models_status.asr_dir else {
+                restore_idle(&idle_msg).await;
+                return Err(format!("未找到 {} 模型目录。", spec.name));
+            };
+            let Some(vad_dir) = models_status.vad_dir else {
+                restore_idle(&idle_msg).await;
+                return Err("未找到 fsmn-vad 模型目录。".to_string());
+            };
+            (py, asr_dir, vad_dir)
+        } else {
+            let cfg_clone = cfg.clone();
+            let report = match tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg_clone)).await {
+                Ok(r) => r,
+                Err(e) => {
+                    restore_idle(&idle_msg).await;
+                    return Err(format!("环境探测异常: {}", e));
+                }
+            };
+            self.update_preflight_cache(&cfg, &report).await;
+
+            if self.model_generation.load(Ordering::SeqCst) != gen {
+                return Err("模型切换已取消旧的加载请求。".to_string());
+            }
+
+            if !report.all_ok {
+                restore_idle(&idle_msg).await;
+                return Err("环境体检未全部通过，请先修复缺失依赖。".to_string());
+            }
+            if !report.models.ready {
+                restore_idle(&idle_msg).await;
+                return Err(format!("{} 权重尚未就绪，请先下载或选择已有模型目录。", spec.name));
+            }
+            let Some(python_exe) = report.tools.python_path.clone() else {
+                restore_idle(&idle_msg).await;
+                return Err("未找到可用的 Python 解释器。".to_string());
+            };
+            let Some(asr_dir) = report.models.asr_dir.clone() else {
+                restore_idle(&idle_msg).await;
+                return Err(format!("未找到 {} 模型目录。", spec.name));
+            };
+            let Some(vad_dir) = report.models.vad_dir.clone() else {
+                restore_idle(&idle_msg).await;
+                return Err("未找到 fsmn-vad 模型目录。".to_string());
+            };
+            (python_exe, asr_dir, vad_dir)
+        };
+
+        let script = match WorkerClient::locate_worker_script(app) {
+            Ok(s) => s,
+            Err(err) => {
+                restore_idle(&idle_msg).await;
+                return Err(err);
+            }
+        };
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let worker = match WorkerClient::spawn(&python_exe, &script, event_tx).await {
             Ok(w) => Arc::new(w),
             Err(err) => {
                 if self.model_generation.load(Ordering::SeqCst) == gen {
+                    self.clear_preflight_cache().await;
                     self.emit_model_state(app, "error", &err, 0).await;
                 }
                 return Err(err);
@@ -410,6 +502,7 @@ impl AppState {
             worker.shutdown().await;
             let msg = format!("Worker 握手失败：{}", err.message);
             if self.model_generation.load(Ordering::SeqCst) == gen {
+                self.clear_preflight_cache().await;
                 self.emit_model_state(app, "error", &msg, 0).await;
             }
             return Err(msg);
@@ -454,6 +547,7 @@ impl AppState {
             }
             Err(err) => {
                 worker.shutdown().await;
+                self.clear_preflight_cache().await;
                 let msg = format!("模型加载失败：{}", err.message);
                 self.emit_model_state(app, "error", &msg, 0).await;
                 Err(msg)
@@ -848,7 +942,11 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         let _ = app.emit("task-progress", json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
 
         let src = PathBuf::from(&task.source_path);
-        let probe = probe_media(&ffmpeg_exe, &src);
+        let ffmpeg_probe = ffmpeg_exe.clone();
+        let src_probe = src.clone();
+        let probe = tauri::async_runtime::spawn_blocking(move || probe_media(&ffmpeg_probe, &src_probe))
+            .await
+            .map_err(|e| format!("媒体探测异常: {}", e))?;
         let duration_ms = match probe {
             Ok(p) => {
                 if !p.has_audio {
@@ -880,11 +978,13 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         {
             let downloading = *state.download_active.lock().await;
             let target_model = normalize_model_id(&cfg.model_id);
-            let loaded_ok = state.loaded_model_id.lock().await.as_deref() == Some(target_model.as_str())
-                && state.model_state.lock().await.status == "ready";
+            let st_snapshot = state.model_state.lock().await.clone();
+            let already_ready_or_loading = (st_snapshot.status == "ready"
+                && state.loaded_model_id.lock().await.as_deref() == Some(target_model.as_str()))
+                || (st_snapshot.status == "loading" && st_snapshot.model_id == target_model);
             let models_ok = !cfg.models_dir.trim().is_empty()
                 && check_models_ready(&cfg.models_dir, &target_model);
-            if !downloading && !loaded_ok && models_ok {
+            if !downloading && !already_ready_or_loading && models_ok {
                 let app_preload = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = app_preload.state::<AppState>();
@@ -1308,4 +1408,57 @@ pub fn make_task_id() -> String {
 
 pub fn check_models_ready(models_dir: &str, model_id: &str) -> bool {
     check_models(models_dir, model_id).0.ready
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CachedPreflight;
+
+    #[test]
+    fn cached_preflight_matches_only_when_ok_and_same_paths() {
+        let exe = std::env::current_exe().unwrap();
+        let py_str = exe.to_string_lossy().to_string();
+
+        let cached = CachedPreflight {
+            python_path_cfg: "E:/venv/python.exe".to_string(),
+            ffmpeg_path_cfg: "E:/ffmpeg/ffmpeg.exe".to_string(),
+            all_ok: true,
+            resolved_python: Some(py_str.clone()),
+        };
+
+        assert!(cached.matches_cfg(" E:/venv/python.exe ", "E:/ffmpeg/ffmpeg.exe"));
+        assert!(!cached.matches_cfg("E:/other/python.exe", "E:/ffmpeg/ffmpeg.exe"));
+        assert!(!cached.matches_cfg("E:/venv/python.exe", "E:/other/ffmpeg.exe"));
+
+        let failed = CachedPreflight {
+            all_ok: false,
+            ..cached.clone()
+        };
+        assert!(!failed.matches_cfg("E:/venv/python.exe", "E:/ffmpeg/ffmpeg.exe"));
+
+        let missing_py = CachedPreflight {
+            resolved_python: Some("Z:/definitely/does/not/exist/python.exe".to_string()),
+            ..cached
+        };
+        assert!(!missing_py.matches_cfg("E:/venv/python.exe", "E:/ffmpeg/ffmpeg.exe"));
+    }
+
+    #[test]
+    fn cached_preflight_clear_resets_cache() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let slot: std::sync::Arc<tokio::sync::Mutex<Option<CachedPreflight>>> =
+                std::sync::Arc::new(tokio::sync::Mutex::new(Some(CachedPreflight {
+                    python_path_cfg: String::new(),
+                    ffmpeg_path_cfg: String::new(),
+                    all_ok: true,
+                    resolved_python: None,
+                })));
+            assert!(slot.lock().await.is_some());
+            *slot.lock().await = None;
+            assert!(slot.lock().await.is_none());
+        });
+    }
 }

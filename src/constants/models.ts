@@ -31,7 +31,7 @@ export const MODELS: Record<ModelId, ModelSpec> = {
     badge: '极速',
     sizeLabel: '约 900 MB',
     langs: '中英日韩粤',
-    desc: '非自回归极速识别，显存占用低，仅输出纯文字，不支持热词',
+    desc: '极速识别显存占用低，不支持热词',
     supportsHotwords: false,
   },
 };

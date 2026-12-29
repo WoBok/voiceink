@@ -44,7 +44,7 @@ const MODEL_SPECS: [ModelSpec; 2] = [
         badge: "极速",
         size_label: "约 900 MB",
         langs: "中英日韩粤",
-        desc: "非自回归极速识别，显存占用低，仅输出纯文字，不支持热词",
+        desc: "极速识别显存占用低，不支持热词",
         supports_hotwords: false,
         default_language: "auto",
         batch_eco: 2,

@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import { getModelSpec } from '../constants/models';
-import type { AppConfig, ExportFormat, ModelId, SegmentRecord, TaskRecord } from '../types/ipc';
+import type {
+  AppConfig,
+  ExportFormat,
+  ModelId,
+  ModelLifecycleState,
+  SegmentRecord,
+  TaskRecord,
+} from '../types/ipc';
 import { copyText } from '../utils/clipboard';
 import {
   cleanSentence,
@@ -10,12 +17,13 @@ import {
 } from '../utils/filler';
 import { fileStem, formatClock, formatSrtStamp, wordsFromText } from '../utils/format';
 import { Icon } from './Icons';
-import { renderStateTag } from './TaskList';
+import { getWaitingModelPhase, renderStateTag } from './TaskList';
 
 interface ResultPaneProps {
   task: TaskRecord | null;
   segments: SegmentRecord[];
   audioProgress: number;
+  modelState: ModelLifecycleState;
   config: AppConfig;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onUpdateTaskHotwords: (task: TaskRecord, hotwords: string[]) => Promise<void>;
@@ -46,6 +54,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   task,
   segments,
   audioProgress,
+  modelState,
   config,
   onSaveConfig,
   onUpdateTaskHotwords,
@@ -189,6 +198,8 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   }
 
   const busy = task.state === 'audio' || task.state === 'vad' || task.state === 'asr';
+  const waitingPhase = getWaitingModelPhase(task, audioProgress, modelState);
+  const activeModelName = getModelSpec(modelState.modelId || config.modelId).name;
   const pct =
     task.state === 'done'
       ? 100
@@ -324,7 +335,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
           >
             {task.fileName}
           </h1>
-          <div>{renderStateTag(task)}</div>
+          <div>{renderStateTag(task, waitingPhase)}</div>
         </div>
         <div className="row meta">
           <span className="row"><Icon name="clock" />时长 {formatClock(task.durationMs)}</span>
@@ -457,7 +468,11 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
           <div className="empty">
             <div
               className={`empty-emblem subtle${
-                task.state === 'error' ? ' err' : task.state === 'paused' ? ' warn' : ''
+                task.state === 'error'
+                  ? ' err'
+                  : task.state === 'paused' || waitingPhase
+                    ? ' warn'
+                    : ''
               }`}
               aria-hidden="true"
             >
@@ -486,9 +501,13 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                     ? '已暂停'
                     : task.state === 'wait'
                       ? '排队中'
-                      : task.errorCode === 'NO_SPEECH_DETECTED'
-                        ? '未发现有效人声'
-                        : ''}
+                      : waitingPhase === 'after_audio'
+                        ? '音轨已提取，正在加载模型'
+                        : waitingPhase === 'before_asr'
+                          ? '切片已完成，正在加载模型'
+                          : task.errorCode === 'NO_SPEECH_DETECTED'
+                            ? '未发现有效人声'
+                            : ''}
             </strong>
             <p className="small">
               {task.state === 'error'
@@ -501,15 +520,19 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                     ? '上一项处理完成后将自动开始转录。'
                     : task.errorCode === 'NO_SPEECH_DETECTED'
                       ? '已完成检测，但未在音轨中发现有效人声。'
-                      : busy
-                        ? task.state === 'audio'
-                          ? '正在使用 FFmpeg 提取 16kHz 单声道音轨…'
-                          : task.state === 'vad'
-                            ? '正在运行 fsmn-vad 检测人声片段…'
-                            : '正在等待首批识别结果返回…'
-                        : task.state === 'paused'
-                          ? '任务已暂停，可从当前断点继续转录。'
-                          : '暂无转写结果'}
+                      : waitingPhase === 'after_audio'
+                        ? `正在加载 ${activeModelName}，就绪后自动开始切片`
+                        : waitingPhase === 'before_asr'
+                          ? `正在加载 ${activeModelName}，就绪后自动开始识别`
+                          : busy
+                            ? task.state === 'audio'
+                              ? '正在使用 FFmpeg 提取 16kHz 单声道音轨…'
+                              : task.state === 'vad'
+                                ? '正在运行 fsmn-vad 检测人声片段…'
+                                : '正在等待首批识别结果返回…'
+                            : task.state === 'paused'
+                              ? '任务已暂停，可从当前断点继续转录。'
+                              : '暂无转写结果'}
             </p>
             {task.state === 'wait' && (
               <div className="empty-actions">
@@ -683,23 +706,27 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
           ) : (
             <>
               <div className="od-field" style={{ whiteSpace: 'nowrap' }}>
-                <b className={busy ? 'blue' : task.state === 'paused' ? 'warning' : 'good'}>
-                  {task.state === 'paused'
-                    ? '转录已暂停'
-                    : task.state === 'audio'
-                      ? 'FFmpeg 抽音中'
-                      : task.state === 'vad'
-                        ? 'VAD 切片中'
-                        : task.state === 'asr'
-                          ? '正在转录'
-                          : '转录完成'}
+                <b className={waitingPhase ? 'warning' : busy ? 'blue' : task.state === 'paused' ? 'warning' : 'good'}>
+                  {waitingPhase
+                    ? '等待模型加载'
+                    : task.state === 'paused'
+                      ? '转录已暂停'
+                      : task.state === 'audio'
+                        ? 'FFmpeg 抽音中'
+                        : task.state === 'vad'
+                          ? 'VAD 切片中'
+                          : task.state === 'asr'
+                            ? '正在转录'
+                            : '转录完成'}
                 </b>
                 <small>
-                  {task.state === 'audio'
-                    ? '提取音轨'
-                    : task.state === 'vad'
-                      ? '检测人声'
-                      : `${task.doneSegments} / ${task.totalSegments} 段`}
+                  {waitingPhase
+                    ? `${activeModelName} 加载中`
+                    : task.state === 'audio'
+                      ? '提取音轨'
+                      : task.state === 'vad'
+                        ? '检测人声'
+                        : `${task.doneSegments} / ${task.totalSegments} 段`}
                 </small>
               </div>
 

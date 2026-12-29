@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { TaskRecord } from '../types/ipc';
+import type { ModelLifecycleState, TaskRecord } from '../types/ipc';
 import { AUDIO_EXTENSIONS } from '../constants/brand';
 import { fileExt, formatBytes, formatClock, formatDateTime } from '../utils/format';
 import { Equalizer, Icon } from './Icons';
@@ -12,6 +12,7 @@ interface TaskListProps {
   historyQuery: string;
   historyBump: boolean;
   audioProgressMap: Record<string, number>;
+  modelState: ModelLifecycleState;
   onTabChange: (history: boolean) => void;
   onHistoryQueryChange: (q: string) => void;
   onSelect: (id: string) => void;
@@ -43,7 +44,28 @@ function taskPercent(t: TaskRecord, stageProgress = 0): number {
   return 0;
 }
 
-export function renderStateTag(t: TaskRecord): React.ReactNode {
+export type WaitingModelPhase = 'after_audio' | 'before_asr' | null;
+
+export function getWaitingModelPhase(
+  task: TaskRecord,
+  stageProgress: number,
+  modelState?: ModelLifecycleState,
+): WaitingModelPhase {
+  if (!modelState) return null;
+  const modelBusy = modelState.status === 'loading' || modelState.status === 'unloading';
+  if (task.state === 'audio' && stageProgress >= 100 && modelState.status !== 'ready') {
+    return 'after_audio';
+  }
+  if (task.state === 'asr' && task.doneSegments === 0 && modelBusy) {
+    return 'before_asr';
+  }
+  return null;
+}
+
+export function renderStateTag(t: TaskRecord, waitingPhase?: WaitingModelPhase): React.ReactNode {
+  if (waitingPhase) {
+    return <span className="tag alert"><Icon name="spin" />加载模型</span>;
+  }
   switch (t.state) {
     case 'audio':
       return <span className="tag live"><Equalizer />抽音中</span>;
@@ -72,6 +94,7 @@ export const TaskList: React.FC<TaskListProps> = ({
   historyQuery,
   historyBump,
   audioProgressMap,
+  modelState,
   onTabChange,
   onHistoryQueryChange,
   onSelect,
@@ -215,7 +238,9 @@ export const TaskList: React.FC<TaskListProps> = ({
             const ext = fileExt(t.fileName);
             const isAudio = AUDIO_EXTENSIONS.includes(ext);
             const busy = isActive(t);
-            const pct = taskPercent(t, audioProgressMap[t.id] ?? 0);
+            const stageProg = audioProgressMap[t.id] ?? 0;
+            const waitingPhase = getWaitingModelPhase(t, stageProg, modelState);
+            const pct = taskPercent(t, stageProg);
             return (
               <div
                 key={t.id}
@@ -266,33 +291,35 @@ export const TaskList: React.FC<TaskListProps> = ({
 
                 <div className="progress">
                   <div className="stages">
-                    {busy && t.state !== 'audio' && (
+                    {busy && (t.state !== 'audio' || waitingPhase === 'after_audio') && (
                       <span className="tag ok"><Icon name="check" />抽音</span>
                     )}
                     {busy && t.state === 'asr' && (
                       <span className="tag ok"><Icon name="check" />VAD</span>
                     )}
-                    {renderStateTag(t)}
-                    <span className={`pct ${busy ? 'blue' : 'muted'}`}>
-                      {busy
-                        ? t.state === 'asr' && t.totalSegments > 0
-                          ? `${t.doneSegments}/${t.totalSegments} 段 · ${pct}%`
-                          : `${pct}%`
-                        : t.state === 'done'
-                          ? `${t.charCount.toLocaleString()} 字`
-                          : t.state === 'wait'
-                            ? '等待处理'
-                            : t.state === 'paused'
-                              ? t.totalSegments > 0
-                                ? `${t.doneSegments}/${t.totalSegments} 段`
-                                : `${pct}%`
-                              : t.state === 'cancel'
-                                ? t.cacheDir
-                                  ? '已保留缓存'
-                                  : '可重新开始'
-                                : t.state === 'error'
-                                  ? '点击重试'
-                                  : ''}
+                    {renderStateTag(t, waitingPhase)}
+                    <span className={`pct ${waitingPhase ? 'muted' : busy ? 'blue' : 'muted'}`}>
+                      {waitingPhase
+                        ? '等待就绪'
+                        : busy
+                          ? t.state === 'asr' && t.totalSegments > 0
+                            ? `${t.doneSegments}/${t.totalSegments} 段 · ${pct}%`
+                            : `${pct}%`
+                          : t.state === 'done'
+                            ? `${t.charCount.toLocaleString()} 字`
+                            : t.state === 'wait'
+                              ? '等待处理'
+                              : t.state === 'paused'
+                                ? t.totalSegments > 0
+                                  ? `${t.doneSegments}/${t.totalSegments} 段`
+                                  : `${pct}%`
+                                : t.state === 'cancel'
+                                  ? t.cacheDir
+                                    ? '已保留缓存'
+                                    : '可重新开始'
+                                  : t.state === 'error'
+                                    ? '点击重试'
+                                    : ''}
                     </span>
                   </div>
                   {(busy || t.state === 'paused') && (

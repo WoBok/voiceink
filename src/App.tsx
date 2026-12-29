@@ -801,6 +801,7 @@ export const App: React.FC = () => {
             historyQuery={historyQuery}
             historyBump={historyBump}
             audioProgressMap={audioProgressMap}
+            modelState={modelState}
             onTabChange={(h) => setHistoryOn(h)}
             onHistoryQueryChange={setHistoryQuery}
             onSelect={setSelectedId}
@@ -851,6 +852,7 @@ export const App: React.FC = () => {
           task={currentTask}
           segments={segments}
           audioProgress={currentTask ? (audioProgressMap[currentTask.id] ?? 0) : 0}
+          modelState={modelState}
           config={config}
           onSaveConfig={handleSaveConfig}
           onUpdateTaskHotwords={async (t, words) => {
