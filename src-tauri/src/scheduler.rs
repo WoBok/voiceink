@@ -53,6 +53,7 @@ pub struct AppState {
     pub download_active: Arc<Mutex<bool>>,
     pub active_download_repos: Arc<Mutex<Vec<String>>>,
     pub model_switch_lock: Arc<Mutex<()>>,
+    pub model_load_lock: Arc<Mutex<()>>,
     pub switching_model: Arc<Mutex<bool>>,
     pub model_generation: Arc<AtomicU64>,
 }
@@ -80,6 +81,7 @@ impl AppState {
             download_active: Arc::new(Mutex::new(false)),
             active_download_repos: Arc::new(Mutex::new(Vec::new())),
             model_switch_lock: Arc::new(Mutex::new(())),
+            model_load_lock: Arc::new(Mutex::new(())),
             switching_model: Arc::new(Mutex::new(false)),
             model_generation: Arc::new(AtomicU64::new(0)),
         }
@@ -132,6 +134,7 @@ impl AppState {
     }
 
     pub async fn shutdown_worker(&self, app: &AppHandle, reason: &str) {
+        self.model_generation.fetch_add(1, Ordering::SeqCst);
         self.emit_model_state(app, "unloading", "正在释放显存…", 0).await;
 
         let active_id = self.active_task_id.lock().await.clone();
@@ -218,6 +221,8 @@ impl AppState {
                     let _ = app.emit("task-updated", json!({ "taskId": tid, "modelId": target_id }));
 
                     if st == "audio" {
+                        // Invalidate any in-flight background preload of the previous model
+                        self.model_generation.fetch_add(1, Ordering::SeqCst);
                         // Worker is idle during FFmpeg extraction; unload old model now if mismatched
                         let loaded_mismatch = self.loaded_model_id.lock().await.as_deref() != Some(target_id.as_str());
                         if loaded_mismatch {
@@ -226,13 +231,29 @@ impl AppState {
                                 old_worker.shutdown().await;
                             }
                             *self.loaded_model_id.lock().await = None;
-                            self.emit_model_state(
-                                app,
-                                "idle",
-                                &format!("抽音完成后将加载 {}", spec.name),
-                                0,
-                            )
-                            .await;
+                            let ready = !saved.models_dir.is_empty() && check_models_ready(&saved.models_dir, &target_id);
+                            if ready {
+                                self.emit_model_state(
+                                    app,
+                                    "loading",
+                                    &format!("正在加载 {}…", spec.name),
+                                    0,
+                                )
+                                .await;
+                                let app_preload = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let st = app_preload.state::<AppState>();
+                                    let _ = st.ensure_models_loaded(&app_preload).await;
+                                });
+                            } else {
+                                self.emit_model_state(
+                                    app,
+                                    "idle",
+                                    &format!("抽音完成后将加载 {}", spec.name),
+                                    0,
+                                )
+                                .await;
+                            }
                         }
                         return Ok("deferred_audio".to_string());
                     }
@@ -311,6 +332,8 @@ impl AppState {
     }
 
     pub async fn ensure_models_loaded(&self, app: &AppHandle) -> Result<Arc<WorkerClient>, String> {
+        let _load_guard = self.model_load_lock.lock().await;
+
         let cfg = {
             let mut cm = self.config.lock().await;
             cm.reload_if_changed(false).config
@@ -342,6 +365,10 @@ impl AppState {
         let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
             .await
             .map_err(|e| format!("环境探测异常: {}", e))?;
+
+        if self.model_generation.load(Ordering::SeqCst) != gen {
+            return Err("模型切换已取消旧的加载请求。".to_string());
+        }
 
         if !report.all_ok {
             return Err("环境体检未全部通过，请先修复缺失依赖。".to_string());
@@ -846,6 +873,24 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
                 guard.take();
             }
             return Ok(());
+        }
+
+        // Parallel warmup: audio extraction (CPU/disk) and model loading (GPU) overlap cleanly.
+        // ensure_models_loaded is serialized by model_load_lock, so Stage 2 reuses this exact worker.
+        {
+            let downloading = *state.download_active.lock().await;
+            let target_model = normalize_model_id(&cfg.model_id);
+            let loaded_ok = state.loaded_model_id.lock().await.as_deref() == Some(target_model.as_str())
+                && state.model_state.lock().await.status == "ready";
+            let models_ok = !cfg.models_dir.trim().is_empty()
+                && check_models_ready(&cfg.models_dir, &target_model);
+            if !downloading && !loaded_ok && models_ok {
+                let app_preload = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_preload.state::<AppState>();
+                    let _ = st.ensure_models_loaded(&app_preload).await;
+                });
+            }
         }
 
         let app_prog = app.clone();
