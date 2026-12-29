@@ -139,6 +139,8 @@ textarea::placeholder {
 
 .od-icon {
   display: inline-block;
+  width: var(--od-icon-size, 17px);
+  height: var(--od-icon-size, 17px);
   inline-size: var(--od-icon-size, 17px);
   block-size: var(--od-icon-size, 17px);
   flex: none;
@@ -253,7 +255,7 @@ textarea::placeholder {
 .titlebar {
   height: 54px;
   gap: 0;
-  padding-left: var(--edge);
+  padding: 0 12px 0 var(--edge);
   user-select: none;
 }
 
@@ -280,18 +282,20 @@ textarea::placeholder {
 }
 
 .titlebar .divider.last {
-  margin: 0 8px 0 12px;
+  margin: 0 6px 0 10px;
 }
 
 .win-btn {
-  min-height: 40px;
-  width: 46px;
-  border-radius: 0;
+  width: 36px;
+  height: 34px;
+  min-height: 34px;
+  border-radius: 7px;
   padding: 0;
+  margin-left: 4px;
 }
 
 .win-btn .od-icon {
-  --od-icon-size: 16px;
+  --od-icon-size: 15px;
 }
 
 /* Workspace Grid */
@@ -329,10 +333,25 @@ textarea::placeholder {
   transition: border-color var(--fast), background var(--fast);
 }
 
-.dropzone > .od-icon {
-  --od-icon-size: 40px;
+.drop-emblem {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  margin-bottom: 10px;
   color: var(--action);
-  margin-bottom: 6px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--tint) 75%, var(--paper)) 0%, var(--pressed) 100%);
+  border: 1px solid color-mix(in srgb, var(--dash) 55%, var(--line));
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--action) 10%, transparent);
+}
+
+.drop-emblem .od-icon {
+  --od-icon-size: 26px;
+}
+
+.drop-emblem svg path {
+  stroke-width: 1.85;
 }
 
 .dropzone h2 {
@@ -826,16 +845,56 @@ mark.hit {
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   color: var(--muted);
   text-align: center;
-  padding: 36px 16px;
+  padding: 36px 20px;
   min-height: 240px;
 }
 
-.empty > .od-icon {
-  --od-icon-size: 36px;
-  color: var(--blue);
+.empty-emblem {
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+  flex: none;
+}
+
+.empty-emblem.subtle {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  color: var(--strong);
+  background: var(--hover);
+  border: 1px solid var(--line);
+}
+
+.empty-emblem.subtle .od-icon {
+  --od-icon-size: 22px;
+  opacity: 0.78;
+}
+
+.empty-emblem.hero {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  margin-bottom: 6px;
+  color: var(--action);
+  background: linear-gradient(180deg, var(--tint) 0%, var(--pressed) 100%);
+  border: 1px solid color-mix(in srgb, var(--dash) 60%, var(--line));
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--action) 12%, transparent);
+}
+
+.empty-hero h2 {
+  font-size: 18px;
+  line-height: 1.4;
+  color: var(--ink);
+  letter-spacing: 0.01em;
+}
+
+.empty-hero p {
+  max-width: 340px;
+  line-height: 1.65;
+  color: var(--muted);
 }
 
 /* Popups, Modals & Drawer */
@@ -1195,7 +1254,8 @@ pre {
   button:hover:enabled { background: var(--hover); }
   button.primary:hover:enabled { background: color-mix(in srgb, var(--action), #061526 10%); color: var(--on); }
   button.danger-btn:hover:enabled { background: color-mix(in srgb, var(--red), #000 12%); color: #fff; }
-  .win-btn.close-btn:hover { background: #c42b1c; color: #fff; }
+  .win-btn.close-btn:hover { background: var(--danger); color: var(--red); }
+  .win-btn.close-btn:active:enabled { background: color-mix(in srgb, var(--red) 20%, var(--danger)); color: var(--red); }
   .task:hover { border-color: var(--dash); }
   .task.selected:hover { border-color: var(--action); }
   .sentence:hover { background: var(--tint); }

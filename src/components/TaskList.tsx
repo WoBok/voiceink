@@ -121,7 +121,9 @@ export const TaskList: React.FC<TaskListProps> = ({
       <section className="od-scroll cards" aria-label="任务列表">
         {items.length === 0 ? (
           <div className="empty">
-            <Icon name="file" />
+            <div className="empty-emblem subtle" aria-hidden="true">
+              <Icon name="file" />
+            </div>
             <p className="small">
               {historyOn
                 ? historyQuery.trim()

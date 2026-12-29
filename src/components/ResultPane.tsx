@@ -84,8 +84,16 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   if (!task) {
     return (
       <article className="results-pane">
-        <div className="empty" style={{ gridRow: '1 / -1' }}>
-          <Icon name="audio" />
+        <div className="empty empty-hero" style={{ gridRow: '1 / -1' }}>
+          <div className="empty-emblem hero" aria-hidden="true">
+            <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+              <rect x="3" y="13" width="3.5" height="6" rx="1.75" fill="currentColor" opacity="0.55" />
+              <rect x="9" y="8.5" width="3.5" height="15" rx="1.75" fill="currentColor" opacity="0.82" />
+              <rect x="15" y="4.5" width="3.5" height="23" rx="1.75" fill="currentColor" />
+              <rect x="21" y="10" width="3.5" height="12" rx="1.75" fill="currentColor" opacity="0.78" />
+              <rect x="27" y="13.5" width="3.5" height="5" rx="1.75" fill="currentColor" opacity="0.48" />
+            </svg>
+          </div>
           <h2>等待转写任务</h2>
           <p className="small">将视频或音频拖入窗口任意位置，即可自动抽取音轨并开始本地识别。</p>
         </div>

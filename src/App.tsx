@@ -344,9 +344,14 @@ export const App: React.FC = () => {
   };
 
   const handleSaveConfig = async (next: AppConfig) => {
-    const saved = await api.saveConfig(next);
-    setConfig(saved);
-    applyTheme(saved.theme);
+    try {
+      const saved = await api.saveConfig(next);
+      setConfig(saved);
+      applyTheme(saved.theme);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+      throw e;
+    }
   };
 
   const handleToggleMemory = async () => {
