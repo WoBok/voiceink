@@ -46,6 +46,15 @@ const DEFAULT_CONFIG: AppConfig = {
   modelsDir: '',
   pythonPath: '',
   ffmpegPath: '',
+  aiControl: {
+    enabled: false,
+    allowHeadlessLaunch: true,
+    headlessIdleExitMinutes: 15,
+    headlessShowTray: true,
+    allowDestructive: false,
+    fixedPort: null,
+    maxFilesPerDir: 100,
+  },
 };
 
 const EMPTY_GPU: GpuTelemetry = {
@@ -998,6 +1007,7 @@ export const App: React.FC = () => {
               if (r) toast(`重新探测完成 · ${r.passed}/${r.total}`);
             });
           }}
+          onToast={toast}
           onCancel={() => setModal('none')}
         />
       )}

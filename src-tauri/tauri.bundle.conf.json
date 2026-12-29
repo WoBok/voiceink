@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "../worker/*.py": "worker/",
+      "../docs/SKILL.md": "docs/SKILL.md",
+      "target/release/voiceink-cli.exe": "voiceink-cli.exe",
+      "target/release/voiceink-mcp.exe": "voiceink-mcp.exe"
+    }
+  }
+}

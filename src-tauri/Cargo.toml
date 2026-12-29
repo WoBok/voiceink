@@ -3,10 +3,23 @@ name = "voiceink"
 version = "0.2.0"
 description = "声印 / VoiceInk — Windows 11 local video-to-text desktop app powered by Fun-ASR-Nano-2512 and SenseVoiceSmall"
 edition = "2021"
+default-run = "voiceink"
 
 [lib]
 name = "voiceink_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "voiceink"
+path = "src/main.rs"
+
+[[bin]]
+name = "voiceink-cli"
+path = "src/bin/voiceink-cli.rs"
+
+[[bin]]
+name = "voiceink-mcp"
+path = "src/bin/voiceink-mcp.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -17,10 +30,16 @@ tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-clipboard-manager = "2"
+tauri-plugin-single-instance = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+axum = "0.7"
+getrandom = "0.2"
+ureq = { version = "2", default-features = false, features = ["json"] }
+clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 walkdir = "2"
@@ -31,6 +50,7 @@ anyhow = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

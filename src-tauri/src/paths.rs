@@ -47,6 +47,18 @@ pub fn worker_log_path() -> PathBuf {
     logs_dir().join("worker.log")
 }
 
+pub fn runtime_path() -> PathBuf {
+    app_data_dir().join("runtime.json")
+}
+
+pub fn ai_audit_log_path() -> PathBuf {
+    logs_dir().join("ai-control.log")
+}
+
+pub fn ai_exports_dir() -> PathBuf {
+    cache_dir().join("ai-exports")
+}
+
 pub fn ensure_dirs() -> std::io::Result<()> {
     std::fs::create_dir_all(app_data_dir())?;
     std::fs::create_dir_all(cache_dir())?;

@@ -65,6 +65,27 @@ fn convert_rhs_capture_syntax(rhs: &str) -> String {
     with_caps.replace("\\s", " ")
 }
 
+pub fn validate_hot_rules(raw: &str) -> Result<(), (usize, String)> {
+    for (i, line) in raw.lines().enumerate() {
+        let line_no = i + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(sep) = trimmed.find(" = ") else {
+            return Err((line_no, "缺少分隔符「 = 」，格式应为：查找模式 = 替换结果".to_string()));
+        };
+        let lhs = trimmed[..sep].trim();
+        if lhs.is_empty() {
+            return Err((line_no, "等号左侧的查找模式不能为空".to_string()));
+        }
+        if let Err(err) = regex::RegexBuilder::new(lhs).size_limit(1 << 20).build() {
+            return Err((line_no, format!("正则表达式无效: {}", err)));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_hot_rules(raw: &str) -> Vec<(Regex, String)> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -334,6 +355,15 @@ mod tests {
         let res = clean_sentence(input, &opts);
         assert_eq!(res.text, input);
         assert_eq!(res.removed, 0);
+    }
+
+    #[test]
+    fn validate_hot_rules_accepts_valid_and_rejects_bad_regex() {
+        assert!(validate_hot_rules("# comment\n马提斯 = 马蒂斯\n色制|设置 = 色质\n").is_ok());
+        let err_sep = validate_hot_rules("无等号规则").unwrap_err();
+        assert_eq!(err_sep.0, 1);
+        let err_re = validate_hot_rules("正常 = 结果\n[未闭合 = x").unwrap_err();
+        assert_eq!(err_re.0, 2);
     }
 
     #[test]

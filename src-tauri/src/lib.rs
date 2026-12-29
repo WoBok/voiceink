@@ -1,22 +1,29 @@
-mod config;
-mod db;
-mod export;
-mod filler;
+pub mod ai_client;
+mod api_server;
+pub mod config;
+mod core_service;
+pub mod db;
+mod event_sink;
+pub mod export;
+pub mod filler;
 mod media;
-mod models;
-mod paths;
+pub mod models;
+pub mod paths;
 mod preflight;
 mod prompt;
 mod scheduler;
 mod worker;
 
 use config::{AppConfig, ConfigLoadOutcome, ConfigManager};
+use core_service::{
+    enqueue_tasks_core, ensure_main_window, get_ai_control_status_snapshot, graceful_shutdown,
+    remove_orphan_cache_dirs, run_preflight_core, AiControlStatus, EnqueueRequest,
+};
 use db::{now_ms, Database, TaskDetail, TaskRecord};
 use export::{format_paragraphs, write_export_file};
 use filler::FillerOptions;
-use media::{expand_media_paths, probe_media};
-use paths::{cache_dir, config_path, db_path, ensure_dirs};
-use preflight::{resolve_ffmpeg, run_preflight, PreflightReport};
+use paths::{config_path, db_path, ensure_dirs};
+use preflight::{run_preflight, PreflightReport};
 use scheduler::{
     check_models_ready, make_task_id, spawn_background_monitors, trigger_queue_runner, AppState,
     ModelLifecycleState,
@@ -54,7 +61,20 @@ async fn save_config(
         let mut cm = state.config.lock().await;
         cm.save(to_save)?
     };
-    let _ = app.emit("config-updated", saved.clone());
+    state.events.emit_event(&app, "config-updated", &saved);
+
+    if old.ai_control.enabled != saved.ai_control.enabled {
+        if saved.ai_control.enabled {
+            let _ = api_server::start_api_server(&app).await;
+        } else {
+            api_server::stop_api_server(&app).await;
+        }
+    } else if old.ai_control.allow_destructive != saved.ai_control.allow_destructive {
+        api_server::refresh_runtime_permissions(&app).await;
+    } else if old.ai_control.fixed_port != saved.ai_control.fixed_port && saved.ai_control.enabled {
+        api_server::stop_api_server(&app).await;
+        let _ = api_server::start_api_server(&app).await;
+    }
 
     if old.python_path != saved.python_path || old.ffmpeg_path != saved.ffmpeg_path {
         state.clear_preflight_cache().await;
@@ -83,26 +103,9 @@ async fn save_config(
 #[tauri::command]
 async fn run_preflight_check(
     app: AppHandle,
-    state: State<'_, AppState>,
     reload_config: bool,
 ) -> Result<PreflightReport, String> {
-    let cfg = {
-        let mut cm = state.config.lock().await;
-        let outcome = cm.reload_if_changed(reload_config);
-        if outcome.changed {
-            let _ = app.emit("config-updated", outcome.config.clone());
-        }
-        if let Some(err) = outcome.error {
-            let _ = app.emit("config-error", err);
-        }
-        outcome.config
-    };
-    let cfg_for_cache = cfg.clone();
-    let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
-        .await
-        .map_err(|e| format!("环境探测失败: {}", e))?;
-    state.update_preflight_cache(&cfg_for_cache, &report).await;
-    Ok(report)
+    run_preflight_core(&app, reload_config).await.map_err(|e| e.message)
 }
 
 #[tauri::command]
@@ -193,81 +196,24 @@ async fn get_task_detail(
 #[tauri::command]
 async fn enqueue_paths(
     app: AppHandle,
-    state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<Vec<TaskRecord>, String> {
-    let media_files = expand_media_paths(&paths);
-    if media_files.is_empty() {
-        return Err("未找到支持的音视频文件。".to_string());
-    }
-
-    let cfg = {
-        let mut cm = state.config.lock().await;
-        cm.reload_if_changed(false).config
-    };
-    let (ffmpeg_opt, _) = resolve_ffmpeg(&cfg.ffmpeg_path);
-
-    let mut created = Vec::new();
-    let db = state.db.lock().await;
-    for path in media_files {
-        let file_name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "untitled".to_string());
-        let source_dir = path
-            .parent()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let file_size_bytes = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
-        let duration_ms = ffmpeg_opt
-            .as_deref()
-            .and_then(|ff| probe_media(ff, &path).ok())
-            .map(|p| p.duration_ms)
-            .unwrap_or(0);
-        let now = now_ms();
-        let task = TaskRecord {
-            id: make_task_id(),
-            parent_task_id: None,
-            file_name,
-            source_path: path.to_string_lossy().to_string(),
-            source_dir,
-            file_size_bytes,
-            duration_ms,
-            state: "wait".to_string(),
-            error_code: None,
-            error_message: None,
-            total_segments: 0,
-            done_segments: 0,
-            elapsed_ms: 0,
-            model_id: models::normalize_model_id(&cfg.model_id),
+    let (created, _, _) = enqueue_tasks_core(
+        &app,
+        EnqueueRequest {
+            paths,
+            model_id: None,
             hotwords: None,
-            waveform: Vec::new(),
-            saved_paths: Vec::new(),
-            cache_dir: None,
-            is_archived: false,
-            created_at: now,
-            updated_at: now,
-            char_count: 0,
-            vad_segments: None,
-        };
-        db.insert_task(&task)?;
-        created.push(task);
-    }
-    drop(db);
-
-    let _ = app.emit("tasks-enqueued", created.clone());
-    trigger_queue_runner(app);
+            auto_start: Some(true),
+            idempotency_key: None,
+            dedupe: Some("none".to_string()),
+            max_files: Some(5000),
+            origin: Some("ui".to_string()),
+        },
+    )
+    .await
+    .map_err(|e| e.message)?;
     Ok(created)
-}
-
-fn remove_orphan_cache_dirs(dirs: Vec<String>) {
-    let root = cache_dir();
-    for dir in dirs {
-        let p = PathBuf::from(&dir);
-        if p.starts_with(&root) && p != root {
-            let _ = std::fs::remove_dir_all(p);
-        }
-    }
 }
 
 #[tauri::command]
@@ -580,6 +526,7 @@ async fn rerun_with_hotwords(
         updated_at: now,
         char_count: 0,
         vad_segments: None,
+        origin: "ui".to_string(),
     };
 
     let db = state.db.lock().await;
@@ -587,7 +534,7 @@ async fn rerun_with_hotwords(
     db.move_task_to_top(&new_task.id)?;
     drop(db);
 
-    let _ = app.emit("tasks-enqueued", vec![new_task.clone()]);
+    state.events.emit_event(&app, "tasks-enqueued", &vec![new_task.clone()]);
     trigger_queue_runner(app);
     Ok(new_task)
 }
@@ -639,6 +586,7 @@ async fn rerun_with_current_model(
         updated_at: now,
         char_count: 0,
         vad_segments: None,
+        origin: "ui".to_string(),
     };
 
     let db = state.db.lock().await;
@@ -646,7 +594,7 @@ async fn rerun_with_current_model(
     db.move_task_to_top(&new_task.id)?;
     drop(db);
 
-    let _ = app.emit("tasks-enqueued", vec![new_task.clone()]);
+    state.events.emit_event(&app, "tasks-enqueued", &vec![new_task.clone()]);
     trigger_queue_runner(app);
     Ok(new_task)
 }
@@ -767,10 +715,20 @@ async fn has_active_work(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.shutdown_worker(&app, "应用正在退出…").await;
-    app.exit(0);
+async fn quit_app(app: AppHandle) -> Result<(), String> {
+    graceful_shutdown(&app, "应用正在退出…").await;
     Ok(())
+}
+
+#[tauri::command]
+async fn get_ai_control_status(app: AppHandle) -> Result<AiControlStatus, String> {
+    Ok(get_ai_control_status_snapshot(&app).await)
+}
+
+#[tauri::command]
+async fn reset_ai_control_token(app: AppHandle) -> Result<AiControlStatus, String> {
+    api_server::reset_api_token(&app).await?;
+    Ok(get_ai_control_status_snapshot(&app).await)
 }
 
 #[tauri::command]
@@ -789,11 +747,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("声印 · VoiceInk")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                let _ = ensure_main_window(app);
             }
             "release" => {
                 let app_clone = app.clone();
@@ -805,9 +759,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "quit" => {
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let st = app_clone.state::<AppState>();
-                    st.shutdown_worker(&app_clone, "应用正在退出…").await;
-                    app_clone.exit(0);
+                    graceful_shutdown(&app_clone, "应用正在退出…").await;
                 });
             }
             _ => {}
@@ -819,12 +771,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.unminimize();
-                    let _ = w.set_focus();
-                }
+                let _ = ensure_main_window(tray.app_handle());
             }
         });
 
@@ -838,6 +785,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = ensure_dirs();
+    let is_headless = std::env::args().any(|a| a == "--headless");
     std::panic::set_hook(Box::new(|info| {
         let log_path = paths::logs_dir().join("panic.log");
         if let Some(parent) = log_path.parent() {
@@ -854,17 +802,46 @@ pub fn run() {
         }
     }));
     let cfg_mgr = ConfigManager::load_or_init(config_path());
+    let initial_ai_cfg = cfg_mgr.get().ai_control.clone();
+    if is_headless && !initial_ai_cfg.enabled {
+        std::process::exit(2);
+    }
+
     let db = Database::open(&db_path()).expect("无法初始化 SQLite 数据库");
-    let app_state = AppState::new(cfg_mgr, db);
+    let app_state = AppState::new(
+        cfg_mgr,
+        db,
+        if is_headless { "headless" } else { "gui" },
+        is_headless,
+    );
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let arg_headless = argv.iter().any(|a| a == "--headless");
+            if !arg_headless {
+                let _ = ensure_main_window(app);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(app_state)
-        .setup(|app| {
-            let _ = setup_tray(app.handle());
+        .setup(move |app| {
+            if !is_headless || initial_ai_cfg.headless_show_tray {
+                let _ = setup_tray(app.handle());
+            }
+            if !is_headless {
+                let _ = ensure_main_window(app.handle());
+            }
+
+            if initial_ai_cfg.enabled {
+                let app_api = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = api_server::start_api_server(&app_api).await;
+                });
+            }
+
             spawn_background_monitors(app.handle().clone());
 
             // Auto preload model if policy == auto and environment + weights are ready
@@ -873,10 +850,12 @@ pub fn run() {
                 let st = app_clone.state::<AppState>();
                 let cfg = st.config.lock().await.get();
                 if cfg.load_policy == "auto" {
+                    let cfg_for_cache = cfg.clone();
                     let report = tauri::async_runtime::spawn_blocking(move || run_preflight(&cfg))
                         .await
                         .ok();
                     if let Some(r) = report {
+                        st.update_preflight_cache(&cfg_for_cache, &r).await;
                         if r.all_ok && r.models.ready {
                             let _ = st.ensure_models_loaded(&app_clone).await;
                         }
@@ -913,8 +892,7 @@ pub fn run() {
                         if busy {
                             let _ = app.emit("request-quit-confirm", true);
                         } else {
-                            st.shutdown_worker(&app, "应用正在退出…").await;
-                            app.exit(0);
+                            graceful_shutdown(&app, "应用正在退出…").await;
                         }
                     }
                 });
@@ -955,6 +933,8 @@ pub fn run() {
             open_path_in_shell,
             has_active_work,
             quit_app,
+            get_ai_control_status,
+            reset_ai_control_token,
             get_config_file_path,
         ])
         .run(tauri::generate_context!())

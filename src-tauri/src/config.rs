@@ -23,6 +23,42 @@ impl Default for FillerTiers {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct AiControlConfig {
+    pub enabled: bool,
+    pub allow_headless_launch: bool,
+    pub headless_idle_exit_minutes: u32,
+    pub headless_show_tray: bool,
+    pub allow_destructive: bool,
+    pub fixed_port: Option<u16>,
+    pub max_files_per_dir: usize,
+}
+
+impl Default for AiControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_headless_launch: true,
+            headless_idle_exit_minutes: 15,
+            headless_show_tray: true,
+            allow_destructive: false,
+            fixed_port: None,
+            max_files_per_dir: 100,
+        }
+    }
+}
+
+impl AiControlConfig {
+    pub fn sanitize(&mut self) {
+        self.headless_idle_exit_minutes = self.headless_idle_exit_minutes.clamp(1, 1440);
+        if self.fixed_port == Some(0) {
+            self.fixed_port = None;
+        }
+        self.max_files_per_dir = self.max_files_per_dir.clamp(1, 5000);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub version: u32,
     pub load_policy: String,              // "auto" | "lazy"
@@ -43,6 +79,7 @@ pub struct AppConfig {
     pub models_dir: String,
     pub python_path: String,
     pub ffmpeg_path: String,
+    pub ai_control: AiControlConfig,
 }
 
 impl Default for AppConfig {
@@ -67,6 +104,7 @@ impl Default for AppConfig {
             models_dir: String::new(),
             python_path: String::new(),
             ffmpeg_path: String::new(),
+            ai_control: AiControlConfig::default(),
         }
     }
 }
@@ -115,6 +153,7 @@ impl AppConfig {
         self.python_path = self.python_path.trim().to_string();
         self.ffmpeg_path = self.ffmpeg_path.trim().to_string();
         self.output_dir = self.output_dir.trim().to_string();
+        self.ai_control.sanitize();
     }
 }
 
@@ -247,6 +286,13 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+pub fn load_config_readonly(path: &Path) -> AppConfig {
+    if !path.exists() {
+        return AppConfig::default();
+    }
+    read_config(path).unwrap_or_default()
+}
+
 fn read_config(path: &Path) -> Result<AppConfig, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("读取失败: {}", e))?;
     let trimmed = raw.trim_start_matches('\u{feff}');
@@ -288,6 +334,24 @@ mod tests {
         assert!(!cfg.filler_tiers.phrase);
         assert_eq!(cfg.filler_words, "");
         assert_eq!(cfg.filler_rules, "");
+        assert!(!cfg.ai_control.enabled);
+        assert!(cfg.ai_control.allow_headless_launch);
+        assert_eq!(cfg.ai_control.headless_idle_exit_minutes, 15);
+        assert!(cfg.ai_control.headless_show_tray);
+        assert!(!cfg.ai_control.allow_destructive);
+        assert_eq!(cfg.ai_control.fixed_port, None);
+        assert_eq!(cfg.ai_control.max_files_per_dir, 100);
+    }
+
+    #[test]
+    fn legacy_config_json_deserializes_with_default_ai_control() {
+        let raw = r#"{"version":1,"modelId":"sensevoice-small","autoSave":true}"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.model_id, "sensevoice-small");
+        assert!(!cfg.ai_control.enabled);
+        assert_eq!(cfg.ai_control.headless_idle_exit_minutes, 15);
+        assert_eq!(cfg.ai_control.max_files_per_dir, 100);
     }
 
     #[test]

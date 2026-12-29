@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { MODEL_LIST, getModelSpec } from '../constants/models';
+import { api } from '../services/tauri';
 import type {
+  AiControlStatus,
   AppConfig,
   BatchProfile,
   CloseBehavior,
@@ -26,8 +29,19 @@ interface SettingsDrawerProps {
   onSave: (next: AppConfig) => Promise<void>;
   onDownloadModel: (modelId: ModelId) => void;
   onRedetect: () => void;
+  onToast: (msg: string) => void;
   onCancel: () => void;
 }
+
+const DEFAULT_AI_CONTROL = {
+  enabled: false,
+  allowHeadlessLaunch: true,
+  headlessIdleExitMinutes: 15,
+  headlessShowTray: true,
+  allowDestructive: false,
+  fixedPort: null,
+  maxFilesPerDir: 100,
+};
 
 export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   config,
@@ -39,6 +53,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onSave,
   onDownloadModel,
   onRedetect,
+  onToast,
   onCancel,
 }) => {
   const [draft, setDraft] = useState<AppConfig>(() => ({
@@ -48,8 +63,70 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
       stutter: config.fillerTiers?.stutter ?? true,
       phrase: config.fillerTiers?.phrase ?? false,
     },
+    aiControl: {
+      ...DEFAULT_AI_CONTROL,
+      ...(config.aiControl ?? {}),
+    },
   }));
   const [error, setError] = useState('');
+  const [aiStatus, setAiStatus] = useState<AiControlStatus | null>(null);
+
+  useEffect(() => {
+    api.getAiControlStatus().then(setAiStatus).catch(() => {});
+  }, [config.aiControl?.enabled]);
+
+  const updateAi = (patch: Partial<AppConfig['aiControl']>) => {
+    setDraft((prev) => ({
+      ...prev,
+      aiControl: {
+        ...DEFAULT_AI_CONTROL,
+        ...prev.aiControl,
+        ...patch,
+      },
+    }));
+  };
+
+  const handleCopyMcp = async () => {
+    const mcpExe = aiStatus?.mcpPath ?? 'voiceink-mcp.exe';
+    const snippet = JSON.stringify(
+      {
+        mcpServers: {
+          voiceink: {
+            command: mcpExe,
+            args: [],
+          },
+        },
+      },
+      null,
+      2,
+    );
+    await writeText(snippet);
+    onToast('已复制 MCP 配置');
+  };
+
+  const handleCopyCli = async () => {
+    const cliExe = aiStatus?.cliPath ?? 'voiceink-cli.exe';
+    const guide = [
+      'VoiceInk 本地命令行调用指引',
+      `可执行文件: ${cliExe}`,
+      '查询历史: voiceink-cli.exe tasks list --archived true --json',
+      '搜索文稿: voiceink-cli.exe search 关键词 --json',
+      '提交转写: voiceink-cli.exe transcribe 音视频绝对路径 --json',
+      '读取文稿: voiceink-cli.exe transcript 任务ID --limit-chars 8000 --json',
+    ].join('\n');
+    await writeText(guide);
+    onToast('已复制 CLI 指引');
+  };
+
+  const handleResetToken = async () => {
+    try {
+      const next = await api.resetAiControlToken();
+      setAiStatus(next);
+      onToast('访问密钥已重置');
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const handleThemeSelect = (mode: ThemeMode) => {
     setDraft((prev) => ({ ...prev, theme: mode }));
@@ -507,6 +584,105 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <option value="tray">最小化到系统托盘</option>
               </select>
             </label>
+          </fieldset>
+
+          <fieldset>
+            <h3>AI 控制接口</h3>
+            <label className="row" style={{ cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={draft.aiControl.enabled}
+                onChange={(e) => updateAi({ enabled: e.target.checked })}
+              />
+              启用 AI 控制接口
+            </label>
+            <small className="muted">允许本地 CLI 或 MCP 客户端读取历史并提交转写</small>
+
+            <div className="od-row">
+              <span className="grow">当前服务状态</span>
+              <span
+                className={
+                  aiStatus?.running
+                    ? 'good'
+                    : draft.aiControl.enabled
+                      ? 'blue'
+                      : 'muted'
+                }
+              >
+                {aiStatus?.running
+                  ? aiStatus.mode === 'headless'
+                    ? `后台模式运行中 · 端口 ${aiStatus.port}`
+                    : `运行中 · 端口 ${aiStatus.port}`
+                  : draft.aiControl.enabled
+                    ? '保存设置后启动'
+                    : '未启用'}
+              </span>
+            </div>
+
+            {aiStatus?.warning && <small className="warning">{aiStatus.warning}</small>}
+
+            <label className="row" style={{ cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={draft.aiControl.allowHeadlessLaunch}
+                onChange={(e) => updateAi({ allowHeadlessLaunch: e.target.checked })}
+              />
+              允许后台静默启动
+            </label>
+            <small className="muted">未打开软件时，由 Agent 按需启动无窗口后台服务</small>
+
+            <div className="od-field" style={{ gap: 6 }}>
+              <span>后台闲置自动退出</span>
+              <div className="seg">
+                {[5, 15, 30].map((min) => (
+                  <button
+                    key={min}
+                    type="button"
+                    className={draft.aiControl.headlessIdleExitMinutes === min ? 'active' : ''}
+                    onClick={() => updateAi({ headlessIdleExitMinutes: min })}
+                  >
+                    {min} 分钟
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="row" style={{ cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={draft.aiControl.headlessShowTray}
+                onChange={(e) => updateAi({ headlessShowTray: e.target.checked })}
+              />
+              后台模式显示托盘图标
+            </label>
+            <small className="muted">方便随时查看任务或手动退出</small>
+
+            <label className="row" style={{ cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={draft.aiControl.allowDestructive}
+                onChange={(e) => updateAi({ allowDestructive: e.target.checked })}
+              />
+              允许删除与覆盖操作
+            </label>
+            <small className="muted">开启后 AI 可删除历史记录或覆盖已有导出文件</small>
+
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+              <button type="button" className="outline" onClick={handleCopyMcp}>
+                复制 MCP 配置
+              </button>
+              <button type="button" className="outline" onClick={handleCopyCli}>
+                复制 CLI 指引
+              </button>
+              <button
+                type="button"
+                className="outline"
+                disabled={!aiStatus?.running}
+                onClick={handleResetToken}
+              >
+                重置访问密钥
+              </button>
+            </div>
           </fieldset>
 
           <fieldset>

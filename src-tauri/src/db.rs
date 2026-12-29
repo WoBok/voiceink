@@ -13,6 +13,24 @@ pub struct SegmentRecord {
     pub edited_text: String,
 }
 
+fn default_origin() -> String {
+    "ui".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub task_id: String,
+    pub file_name: String,
+    pub is_archived: bool,
+    pub state: String,
+    pub idx: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub snippet: String,
+    pub match_source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -39,6 +57,8 @@ pub struct TaskRecord {
     pub updated_at: i64,
     pub char_count: i64,
     pub vad_segments: Option<Vec<[i64; 2]>>,
+    #[serde(default = "default_origin")]
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +80,7 @@ impl Database {
         let conn = Connection::open(path).map_err(|e| format!("打开 SQLite 失败: {}", e))?;
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
             PRAGMA synchronous = NORMAL;
@@ -114,25 +135,41 @@ impl Database {
         )
         .map_err(|e| format!("初始化数据库结构失败: {}", e))?;
 
-        // Smooth schema migration for existing v0.1.0 databases missing tasks.model_id
-        let has_model_col: bool = {
+        // Smooth schema migration for existing v0.1.0 databases missing tasks.model_id / origin / idempotency_key
+        let cols: Vec<String> = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(tasks)")
                 .map_err(|e| e.to_string())?;
-            let cols: Vec<String> = stmt
+            let out: Vec<String> = stmt
                 .query_map([], |row| row.get::<_, String>(1))
                 .map_err(|e| e.to_string())?
                 .filter_map(|r| r.ok())
                 .collect();
-            cols.iter().any(|c| c == "model_id")
+            out
         };
-        if !has_model_col {
+        if !cols.iter().any(|c| c == "model_id") {
             conn.execute(
                 "ALTER TABLE tasks ADD COLUMN model_id TEXT NOT NULL DEFAULT 'fun-asr-nano'",
                 [],
             )
             .map_err(|e| format!("迁移数据库 model_id 列失败: {}", e))?;
         }
+        if !cols.iter().any(|c| c == "origin") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN origin TEXT NOT NULL DEFAULT 'ui'",
+                [],
+            )
+            .map_err(|e| format!("迁移数据库 origin 列失败: {}", e))?;
+        }
+        if !cols.iter().any(|c| c == "idempotency_key") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN idempotency_key TEXT", [])
+                .map_err(|e| format!("迁移数据库 idempotency_key 列失败: {}", e))?;
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency_key ON tasks(idempotency_key) WHERE idempotency_key IS NOT NULL",
+            [],
+        )
+        .map_err(|e| format!("创建幂等索引失败: {}", e))?;
 
         // Mark any previously interrupted active tasks as paused and unarchive any non-done tasks on restart
         let now = now_ms();
@@ -148,7 +185,28 @@ impl Database {
         Ok(Self { conn })
     }
 
+    pub fn open_readonly(path: &Path) -> Result<Self, String> {
+        use rusqlite::OpenFlags;
+        if !path.is_file() {
+            return Err("历史数据库尚未创建".to_string());
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format!("以只读模式打开 SQLite 失败: {}", e))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
+            .map_err(|e| format!("设置只读模式失败: {}", e))?;
+        Ok(Self { conn })
+    }
+
     pub fn insert_task(&self, task: &TaskRecord) -> Result<(), String> {
+        self.insert_task_with_idempotency(task, None)
+    }
+
+    pub fn insert_task_with_idempotency(
+        &self,
+        task: &TaskRecord,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), String> {
         let hotwords_json = task
             .hotwords
             .as_ref()
@@ -159,6 +217,11 @@ impl Database {
             Some(serde_json::to_string(&task.waveform).unwrap_or_else(|_| "[]".to_string()))
         };
         let saved_json = serde_json::to_string(&task.saved_paths).unwrap_or_else(|_| "[]".to_string());
+        let origin = if task.origin.trim().is_empty() {
+            "ui"
+        } else {
+            task.origin.trim()
+        };
         self.conn
             .execute(
                 "INSERT INTO tasks (
@@ -166,8 +229,8 @@ impl Database {
                     file_size_bytes, duration_ms, state, error_code, error_message,
                     total_segments, done_segments, elapsed_ms, model_id, hotwords_json,
                     waveform_json, saved_paths_json, cache_dir, is_archived,
-                    sort_order, created_at, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                    sort_order, created_at, updated_at, origin, idempotency_key
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
                 params![
                     task.id,
                     task.parent_task_id,
@@ -191,55 +254,81 @@ impl Database {
                     task.created_at,
                     task.created_at,
                     task.updated_at,
+                    origin,
+                    idempotency_key.filter(|s| !s.trim().is_empty()),
                 ],
             )
             .map_err(|e| format!("插入任务失败: {}", e))?;
         Ok(())
     }
 
+    fn has_column(&self, table: &str, col: &str) -> bool {
+        let sql = format!("PRAGMA table_info({})", table);
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+            return false;
+        };
+        let found = rows.filter_map(|r| r.ok()).any(|c| c == col);
+        found
+    }
+
     pub fn list_tasks(&self, archived: bool, query: Option<&str>) -> Result<Vec<TaskRecord>, String> {
         let q = query.map(|s| s.trim().to_lowercase()).unwrap_or_default();
         let arch_int = if archived { 1 } else { 0 };
-
-        let mut stmt = if q.is_empty() {
-            self.conn
-                .prepare(
-                    "SELECT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
-                            t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
-                            t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
-                            t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
-                            t.created_at, t.updated_at,
-                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0),
-                            t.model_id
-                     FROM tasks t
-                     WHERE t.is_archived = ?1
-                     ORDER BY t.sort_order DESC, t.created_at DESC",
-                )
-                .map_err(|e| e.to_string())?
+        let origin_expr = if self.has_column("tasks", "origin") {
+            "COALESCE(t.origin, 'ui')"
         } else {
-            self.conn
-                .prepare(
-                    "SELECT DISTINCT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
-                            t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
-                            t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
-                            t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
-                            t.created_at, t.updated_at,
-                            COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s2.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s2 WHERE s2.task_id = t.id), 0),
-                            t.model_id
-                     FROM tasks t
-                     LEFT JOIN segments s ON s.task_id = t.id
-                     WHERE t.is_archived = ?1
-                       AND (LOWER(t.file_name) LIKE ?2 OR LOWER(s.edited_text) LIKE ?2)
-                     ORDER BY t.sort_order DESC, t.created_at DESC",
-                )
-                .map_err(|e| e.to_string())?
+            "'ui'"
         };
+        let model_expr = if self.has_column("tasks", "model_id") {
+            "t.model_id"
+        } else {
+            "'fun-asr-nano'"
+        };
+
+        let sql = if q.is_empty() {
+            format!(
+                "SELECT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
+                        t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
+                        t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
+                        t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
+                        t.created_at, t.updated_at,
+                        COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0),
+                        {},
+                        {}
+                 FROM tasks t
+                 WHERE t.is_archived = ?1
+                 ORDER BY t.sort_order DESC, t.created_at DESC",
+                model_expr, origin_expr
+            )
+        } else {
+            format!(
+                "SELECT DISTINCT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
+                        t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
+                        t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
+                        t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
+                        t.created_at, t.updated_at,
+                        COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s2.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s2 WHERE s2.task_id = t.id), 0),
+                        {},
+                        {}
+                 FROM tasks t
+                 LEFT JOIN segments s ON s.task_id = t.id
+                 WHERE t.is_archived = ?1
+                   AND (LOWER(t.file_name) LIKE ?2 OR LOWER(s.edited_text) LIKE ?2)
+                 ORDER BY t.sort_order DESC, t.created_at DESC",
+                model_expr, origin_expr
+            )
+        };
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
 
         let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TaskRecord> {
             let hotwords_json: Option<String> = row.get(13)?;
             let waveform_json: Option<String> = row.get(14)?;
             let saved_json: String = row.get(15)?;
             let model_raw: String = row.get(21)?;
+            let origin: String = row.get(22)?;
             Ok(TaskRecord {
                 id: row.get(0)?,
                 parent_task_id: row.get(1)?,
@@ -266,6 +355,7 @@ impl Database {
                 updated_at: row.get(19)?,
                 char_count: row.get(20)?,
                 vad_segments: None,
+                origin,
             })
         };
 
@@ -285,24 +375,40 @@ impl Database {
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, String> {
+        let origin_expr = if self.has_column("tasks", "origin") {
+            "COALESCE(t.origin, 'ui')"
+        } else {
+            "'ui'"
+        };
+        let model_expr = if self.has_column("tasks", "model_id") {
+            "t.model_id"
+        } else {
+            "'fun-asr-nano'"
+        };
+        let sql = format!(
+            "SELECT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
+                    t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
+                    t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
+                    t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
+                    t.created_at, t.updated_at,
+                    COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0),
+                    {},
+                    {}
+             FROM tasks t
+             WHERE t.id = ?1",
+            model_expr, origin_expr
+        );
         let row = self
             .conn
             .query_row(
-                "SELECT t.id, t.parent_task_id, t.file_name, t.source_path, t.source_dir,
-                        t.file_size_bytes, t.duration_ms, t.state, t.error_code, t.error_message,
-                        t.total_segments, t.done_segments, t.elapsed_ms, t.hotwords_json,
-                        t.waveform_json, t.saved_paths_json, t.cache_dir, t.is_archived,
-                        t.created_at, t.updated_at,
-                        COALESCE((SELECT SUM(LENGTH(REPLACE(REPLACE(REPLACE(s.edited_text,' ',''),'\n',''),'\r',''))) FROM segments s WHERE s.task_id = t.id), 0),
-                        t.model_id
-                 FROM tasks t
-                 WHERE t.id = ?1",
+                &sql,
                 params![task_id],
                 |row| {
                     let hotwords_json: Option<String> = row.get(13)?;
                     let waveform_json: Option<String> = row.get(14)?;
                     let saved_json: String = row.get(15)?;
                     let model_raw: String = row.get(21)?;
+                    let origin: String = row.get(22)?;
                     Ok(TaskRecord {
                         id: row.get(0)?,
                         parent_task_id: row.get(1)?,
@@ -329,12 +435,233 @@ impl Database {
                         updated_at: row.get(19)?,
                         char_count: row.get(20)?,
                         vad_segments: None,
+                        origin,
                     })
                 },
             )
             .optional()
             .map_err(|e| e.to_string())?;
         Ok(row)
+    }
+
+    pub fn find_task_by_idempotency_key(&self, key: &str) -> Result<Option<TaskRecord>, String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tasks WHERE idempotency_key = ?1 LIMIT 1",
+                params![trimmed],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match id {
+            Some(tid) => self.get_task(&tid),
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_active_task_by_source_path(&self, path: &str) -> Result<Option<TaskRecord>, String> {
+        let target = normalize_win_path_key(path);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, source_path FROM tasks
+                 WHERE is_archived = 0 AND state IN ('wait', 'audio', 'vad', 'asr')
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let matches: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (id, sp) in matches {
+            if normalize_win_path_key(&sp) == target {
+                return self.get_task(&id);
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn count_queue_tasks(&self) -> Result<usize, String> {
+        let cnt: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE is_archived = 0",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    pub fn has_pending_queue_tasks(&self) -> Result<bool, String> {
+        let cnt: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE is_archived = 0 AND state IN ('wait', 'audio', 'vad', 'asr')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(cnt > 0)
+    }
+
+    pub fn list_tasks_filtered(
+        &self,
+        archived: Option<bool>,
+        state: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<TaskRecord>, String> {
+        let mut all = match archived {
+            Some(a) => self.list_tasks(a, query)?,
+            None => {
+                let mut q_list = self.list_tasks(false, query)?;
+                let h_list = self.list_tasks(true, query)?;
+                q_list.extend(h_list);
+                q_list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                q_list
+            }
+        };
+        if let Some(st) = state.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            all.retain(|t| t.state == st);
+        }
+        let lim = limit.clamp(1, 200);
+        Ok(all.into_iter().skip(offset).take(lim).collect())
+    }
+
+    pub fn search_segments(
+        &self,
+        query: &str,
+        archived: Option<bool>,
+        limit: usize,
+        snippet_chars: usize,
+    ) -> Result<Vec<SearchHit>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 100);
+        let snip_len = snippet_chars.clamp(40, 400);
+        let mut hits: Vec<SearchHit> = Vec::new();
+
+        // 1. Try FTS5 first (safe quoted literal query)
+        let fts_escaped = format!("\"{}\"", q.replace('"', "\"\""));
+        let fts_sql = match archived {
+            Some(true) => "SELECT t.id, t.file_name, t.is_archived, t.state FROM segments_fts f JOIN tasks t ON t.id = f.task_id WHERE t.is_archived = 1 AND segments_fts MATCH ?1 LIMIT ?2",
+            Some(false) => "SELECT t.id, t.file_name, t.is_archived, t.state FROM segments_fts f JOIN tasks t ON t.id = f.task_id WHERE t.is_archived = 0 AND segments_fts MATCH ?1 LIMIT ?2",
+            None => "SELECT t.id, t.file_name, t.is_archived, t.state FROM segments_fts f JOIN tasks t ON t.id = f.task_id WHERE segments_fts MATCH ?1 LIMIT ?2",
+        };
+        let mut fts_task_ids: Vec<(String, String, bool, String)> = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(fts_sql) {
+            if let Ok(rows) = stmt.query_map(params![fts_escaped, lim as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                ))
+            }) {
+                for r in rows.flatten() {
+                    if !fts_task_ids.iter().any(|x| x.0 == r.0) {
+                        fts_task_ids.push(r);
+                    }
+                }
+            }
+        }
+
+        let q_lower = q.to_lowercase();
+        for (tid, fname, is_arch, st) in fts_task_ids {
+            if hits.len() >= lim {
+                break;
+            }
+            if let Ok(segs) = self.get_segments(&tid) {
+                let matched = segs
+                    .into_iter()
+                    .find(|s| s.edited_text.to_lowercase().contains(&q_lower));
+                if let Some(seg) = matched {
+                    hits.push(SearchHit {
+                        task_id: tid,
+                        file_name: fname,
+                        is_archived: is_arch,
+                        state: st,
+                        idx: seg.idx,
+                        start_ms: seg.start_ms,
+                        end_ms: seg.end_ms,
+                        snippet: make_snippet(&seg.edited_text, q, snip_len),
+                        match_source: "fts".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 2. Fallback to substring LIKE scan (essential for CJK phrases under unicode61)
+        if hits.is_empty() {
+            let like = format!("%{}%", q_lower);
+            let like_sql = match archived {
+                Some(true) => "SELECT t.id, t.file_name, t.is_archived, t.state, s.idx, s.start_ms, s.end_ms, s.edited_text FROM segments s JOIN tasks t ON t.id = s.task_id WHERE t.is_archived = 1 AND LOWER(s.edited_text) LIKE ?1 ORDER BY t.created_at DESC, s.idx ASC LIMIT ?2",
+                Some(false) => "SELECT t.id, t.file_name, t.is_archived, t.state, s.idx, s.start_ms, s.end_ms, s.edited_text FROM segments s JOIN tasks t ON t.id = s.task_id WHERE t.is_archived = 0 AND LOWER(s.edited_text) LIKE ?1 ORDER BY t.created_at DESC, s.idx ASC LIMIT ?2",
+                None => "SELECT t.id, t.file_name, t.is_archived, t.state, s.idx, s.start_ms, s.end_ms, s.edited_text FROM segments s JOIN tasks t ON t.id = s.task_id WHERE LOWER(s.edited_text) LIKE ?1 ORDER BY t.created_at DESC, s.idx ASC LIMIT ?2",
+            };
+            let mut stmt = self.conn.prepare(like_sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![like, lim as i64], |row| {
+                    let text: String = row.get(7)?;
+                    Ok(SearchHit {
+                        task_id: row.get(0)?,
+                        file_name: row.get(1)?,
+                        is_archived: row.get::<_, i64>(2)? != 0,
+                        state: row.get(3)?,
+                        idx: row.get(4)?,
+                        start_ms: row.get(5)?,
+                        end_ms: row.get(6)?,
+                        snippet: make_snippet(&text, q, snip_len),
+                        match_source: "like".to_string(),
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            hits = rows;
+        }
+
+        // Also match file names if still empty
+        if hits.is_empty() {
+            let like = format!("%{}%", q_lower);
+            let fn_sql = match archived {
+                Some(true) => "SELECT id, file_name, is_archived, state FROM tasks WHERE is_archived = 1 AND LOWER(file_name) LIKE ?1 ORDER BY created_at DESC LIMIT ?2",
+                Some(false) => "SELECT id, file_name, is_archived, state FROM tasks WHERE is_archived = 0 AND LOWER(file_name) LIKE ?1 ORDER BY created_at DESC LIMIT ?2",
+                None => "SELECT id, file_name, is_archived, state FROM tasks WHERE LOWER(file_name) LIKE ?1 ORDER BY created_at DESC LIMIT ?2",
+            };
+            let mut stmt = self.conn.prepare(fn_sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![like, lim as i64], |row| {
+                    let fname: String = row.get(1)?;
+                    Ok(SearchHit {
+                        task_id: row.get(0)?,
+                        file_name: fname.clone(),
+                        is_archived: row.get::<_, i64>(2)? != 0,
+                        state: row.get(3)?,
+                        idx: -1,
+                        start_ms: 0,
+                        end_ms: 0,
+                        snippet: fname,
+                        match_source: "filename".to_string(),
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            hits = rows;
+        }
+
+        Ok(hits)
     }
 
     pub fn get_task_detail(&self, task_id: &str) -> Result<Option<TaskDetail>, String> {
@@ -740,6 +1067,39 @@ impl Database {
     }
 }
 
+fn normalize_win_path_key(path: &str) -> String {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    stripped.replace('/', "\\").to_lowercase()
+}
+
+fn make_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let q_lower = query.to_lowercase();
+    let lower_text = text.to_lowercase();
+    let byte_pos = lower_text.find(&q_lower).unwrap_or(0);
+    let char_pos = lower_text[..byte_pos].chars().count();
+    let q_len = query.chars().count();
+    let half = max_chars.saturating_sub(q_len) / 2;
+    let start = char_pos.saturating_sub(half);
+    let end = (start + max_chars).min(chars.len());
+    let start = end.saturating_sub(max_chars);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for c in &chars[start..end] {
+        out.push(*c);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -801,6 +1161,7 @@ mod tests {
             updated_at: 1000,
             char_count: 0,
             vad_segments: None,
+            origin: "ui".into(),
         };
         db.insert_task(&task).unwrap();
 
@@ -877,6 +1238,7 @@ mod tests {
             updated_at: 1000,
             char_count: 0,
             vad_segments: None,
+            origin: "ui".into(),
         };
         db.insert_task(&task).unwrap();
         db.insert_segments_batch(
@@ -944,6 +1306,7 @@ mod tests {
                 updated_at: 1000,
                 char_count: 0,
                 vad_segments: None,
+                origin: "ui".into(),
             };
             db.insert_task(&task).unwrap();
         }
@@ -989,6 +1352,7 @@ mod tests {
                 updated_at: 1000,
                 char_count: 0,
                 vad_segments: None,
+                origin: "ui".into(),
             };
             let genuine_done = TaskRecord {
                 id: "real_done".into(),
@@ -1046,9 +1410,29 @@ mod tests {
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
+                CREATE TABLE segments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    start_ms INTEGER NOT NULL,
+                    end_ms INTEGER NOT NULL,
+                    paragraph_idx INTEGER NOT NULL DEFAULT 0,
+                    raw_text TEXT NOT NULL,
+                    edited_text TEXT NOT NULL
+                );
                 INSERT INTO tasks (id, file_name, source_path, source_dir, file_size_bytes, duration_ms, state, is_archived, created_at, updated_at)
                 VALUES ('old1', 'legacy.mp4', 'D:\\legacy.mp4', 'D:\\', 100, 1000, 'done', 1, 100, 100);"
             ).unwrap();
+        }
+
+        // Verify read-only access succeeds even BEFORE migration on legacy schema
+        {
+            let ro_legacy = Database::open_readonly(&db_file).unwrap();
+            let list = ro_legacy.list_tasks(true, None).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].origin, "ui");
+            assert_eq!(list[0].model_id, "fun-asr-nano");
+            assert_eq!(ro_legacy.get_task("old1").unwrap().unwrap().origin, "ui");
         }
 
         let db = Database::open(&db_file).unwrap();
@@ -1056,6 +1440,67 @@ mod tests {
         assert_eq!(t.model_id, "fun-asr-nano");
         db.update_task_model_id("old1", "sensevoice-small").unwrap();
         assert_eq!(db.get_task("old1").unwrap().unwrap().model_id, "sensevoice-small");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_open_idempotency_and_cjk_search_fallback() {
+        let dir = std::env::temp_dir().join(format!("voiceink_ai_db_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+
+        {
+            let mut db = Database::open(&db_file).unwrap();
+            let t = TaskRecord {
+                id: "ai_1".into(),
+                parent_task_id: None,
+                file_name: "色彩讲座.mp4".into(),
+                source_path: r"D:\Videos\色彩讲座.mp4".into(),
+                source_dir: r"D:\Videos".into(),
+                file_size_bytes: 2048,
+                duration_ms: 5000,
+                state: "done".into(),
+                error_code: None,
+                error_message: None,
+                total_segments: 1,
+                done_segments: 1,
+                elapsed_ms: 100,
+                model_id: "fun-asr-nano".into(),
+                hotwords: None,
+                waveform: vec![0.1, 0.2],
+                saved_paths: vec![],
+                cache_dir: None,
+                is_archived: true,
+                created_at: 1000,
+                updated_at: 1000,
+                char_count: 0,
+                vad_segments: None,
+                origin: "ai".into(),
+            };
+            db.insert_task_with_idempotency(&t, Some("idem-1")).unwrap();
+            assert!(db.insert_task_with_idempotency(&t, Some("idem-1")).is_err());
+            db.insert_segments_batch(
+                "ai_1",
+                &[SegmentRecord {
+                    idx: 0,
+                    start_ms: 0,
+                    end_ms: 3000,
+                    paragraph_idx: 0,
+                    raw_text: "今天主要讨论画面里的冷暖关系和色质变化。".into(),
+                    edited_text: "今天主要讨论画面里的冷暖关系和色质变化。".into(),
+                }],
+                100,
+            )
+            .unwrap();
+        }
+
+        let ro = Database::open_readonly(&db_file).unwrap();
+        assert!(ro.find_task_by_idempotency_key("idem-1").unwrap().is_some());
+        let hits = ro.search_segments("冷暖关系", Some(true), 10, 80).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task_id, "ai_1");
+        assert!(hits[0].snippet.contains("冷暖关系"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

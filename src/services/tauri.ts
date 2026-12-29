@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AiControlStatus,
   AppConfig,
   ConfigLoadOutcome,
   ExportFormat,
@@ -81,4 +82,8 @@ export const api = {
     invoke<boolean>('has_active_work'),
   quitApp: () =>
     invoke<void>('quit_app'),
+  getAiControlStatus: () =>
+    invoke<AiControlStatus>('get_ai_control_status'),
+  resetAiControlToken: () =>
+    invoke<AiControlStatus>('reset_ai_control_token'),
 };

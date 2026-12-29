@@ -1,5 +1,6 @@
 use crate::config::ConfigManager;
 use crate::db::{compute_paragraph_idx, now_ms, Database, SegmentRecord, TaskRecord};
+use crate::event_sink::EventBus;
 use crate::export::auto_save_task;
 use crate::filler::FillerOptions;
 use crate::media::{cleanup_cache, compute_waveform_bins, extract_audio_wav, probe_media, AudioExtractError};
@@ -10,12 +11,25 @@ use crate::worker::{WorkerClient, WorkerStreamItem};
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, Mutex};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInfo {
+    pub instance_id: String,
+    pub mode: String, // "gui" | "headless"
+    pub ephemeral: bool,
+    pub port: u16,
+    pub token: String,
+    pub started_at: i64,
+    pub running: bool,
+    pub warning: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,10 +101,16 @@ pub struct AppState {
     pub switching_model: Arc<Mutex<bool>>,
     pub model_generation: Arc<AtomicU64>,
     pub cached_preflight: Arc<Mutex<Option<CachedPreflight>>>,
+    pub events: Arc<EventBus>,
+    pub runtime_info: Arc<Mutex<RuntimeInfo>>,
+    pub active_waiters: Arc<AtomicUsize>,
+    pub last_api_activity: Arc<Mutex<Instant>>,
+    pub api_shutdown_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    pub shutting_down: Arc<Mutex<bool>>,
 }
 
 impl AppState {
-    pub fn new(config: ConfigManager, db: Database) -> Self {
+    pub fn new(config: ConfigManager, db: Database, mode: &str, ephemeral: bool) -> Self {
         let initial_model = normalize_model_id(&config.get().model_id);
         let initial_name = get_model_spec(&initial_model).name;
         Self {
@@ -116,7 +136,26 @@ impl AppState {
             switching_model: Arc::new(Mutex::new(false)),
             model_generation: Arc::new(AtomicU64::new(0)),
             cached_preflight: Arc::new(Mutex::new(None)),
+            events: Arc::new(EventBus::new(256)),
+            runtime_info: Arc::new(Mutex::new(RuntimeInfo {
+                instance_id: uuid::Uuid::new_v4().to_string(),
+                mode: mode.to_string(),
+                ephemeral,
+                port: 0,
+                token: String::new(),
+                started_at: now_ms(),
+                running: false,
+                warning: None,
+            })),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+            last_api_activity: Arc::new(Mutex::new(Instant::now())),
+            api_shutdown_tx: Arc::new(Mutex::new(None)),
+            shutting_down: Arc::new(Mutex::new(false)),
         }
+    }
+
+    pub async fn touch_api_activity(&self) {
+        *self.last_api_activity.lock().await = Instant::now();
     }
 
     pub async fn update_preflight_cache(
@@ -170,7 +209,7 @@ impl AppState {
             download_repos,
         };
         *self.model_state.lock().await = state.clone();
-        let _ = app.emit("model-state", state);
+        self.events.emit_event(app, "model-state", &state);
     }
 
     pub async fn touch_last_used(&self) {
@@ -189,7 +228,7 @@ impl AppState {
                 if let Ok(Some(task)) = db.get_task(&tid) {
                     if !matches!(task.state.as_str(), "cancel" | "done") {
                         let _ = db.update_task_state(&tid, "paused", None, None);
-                        let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                        self.events.emit_event(app, "task-updated", &json!({ "taskId": tid, "state": "paused" }));
                     }
                 }
             }
@@ -201,7 +240,7 @@ impl AppState {
             if let Ok(Some(task)) = db.get_task(&tid) {
                 if !matches!(task.state.as_str(), "cancel" | "done") {
                     let _ = db.update_task_state(&tid, "paused", None, None);
-                    let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                    self.events.emit_event(app, "task-updated", &json!({ "taskId": tid, "state": "paused" }));
                 }
             }
         }
@@ -257,12 +296,12 @@ impl AppState {
                         next.model_id = target_id.clone();
                         cm.save(next)?
                     };
-                    let _ = app.emit("config-updated", saved.clone());
+                    self.events.emit_event(app, "config-updated", &saved);
                     {
                         let db = self.db.lock().await;
                         let _ = db.update_task_model_id(tid, &target_id);
                     }
-                    let _ = app.emit("task-updated", json!({ "taskId": tid, "modelId": target_id }));
+                    self.events.emit_event(app, "task-updated", &json!({ "taskId": tid, "modelId": target_id }));
 
                     if st == "audio" {
                         // Invalidate any in-flight background preload of the previous model
@@ -328,7 +367,7 @@ impl AppState {
                     if let Ok(Some(task)) = db.get_task(&tid) {
                         if !matches!(task.state.as_str(), "cancel" | "done") {
                             let _ = db.update_task_state(&tid, "paused", None, None);
-                            let _ = app.emit("task-updated", json!({ "taskId": tid, "state": "paused" }));
+                            self.events.emit_event(app, "task-updated", &json!({ "taskId": tid, "state": "paused" }));
                         }
                     }
                 }
@@ -358,7 +397,7 @@ impl AppState {
                 next.model_id = target_id.clone();
                 cm.save(next)?
             };
-            let _ = app.emit("config-updated", saved.clone());
+            self.events.emit_event(app, "config-updated", &saved);
 
             let ready = !saved.models_dir.is_empty() && check_models_ready(&saved.models_dir, &target_id);
             if (was_loaded || auto_load_if_idle) && ready {
@@ -600,10 +639,11 @@ impl AppState {
                 }
                 cm.save(next)?
             };
-            let _ = app.emit("config-updated", next_cfg);
-            let _ = app.emit(
+            self.events.emit_event(app, "config-updated", &next_cfg);
+            self.events.emit_event(
+                app,
                 "download-finished",
-                json!({ "ok": true, "modelsDir": dir, "downloadedModelIds": picked_ids }),
+                &json!({ "ok": true, "modelsDir": dir, "downloadedModelIds": picked_ids }),
             );
             return Ok(());
         }
@@ -670,10 +710,11 @@ impl AppState {
                         let saved = cm.save(next.clone()).unwrap_or(next);
                         saved
                     };
-                    let _ = app_clone.emit("config-updated", saved_cfg.clone());
-                    let _ = app_clone.emit(
+                    state.events.emit_event(&app_clone, "config-updated", &saved_cfg);
+                    state.events.emit_event(
+                        &app_clone,
                         "download-finished",
-                        json!({
+                        &json!({
                             "ok": true,
                             "modelsDir": target_clone,
                             "downloadedModelIds": picked_clone
@@ -682,9 +723,10 @@ impl AppState {
                 }
                 Err(err) => {
                     let cancelled = err.code == "CANCELLED" || !was_active;
-                    let _ = app_clone.emit(
+                    state.events.emit_event(
+                        &app_clone,
                         "download-finished",
-                        json!({
+                        &json!({
                             "ok": false,
                             "cancelled": cancelled,
                             "message": err.message
@@ -806,9 +848,10 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         drop(db);
 
                         state.touch_last_used().await;
-                        let _ = app.emit(
+                        state.events.emit_event(
+                            &app,
                             "task-asr-batch",
-                            json!({
+                            &json!({
                                 "taskId": tid,
                                 "state": current_state,
                                 "items": batch_records,
@@ -826,9 +869,10 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0)
                             .min(100);
-                        let _ = app.emit(
+                        state.events.emit_event(
+                            &app,
                             "task-progress",
-                            json!({ "taskId": tid, "state": "vad", "progress": pct }),
+                            &json!({ "taskId": tid, "state": "vad", "progress": pct }),
                         );
                     }
                 }
@@ -847,7 +891,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         status: "downloading".to_string(),
                         message: String::new(),
                     };
-                    let _ = app.emit("download-progress", payload);
+                    state.events.emit_event(&app, "download-progress", &payload);
                 }
                 "download_done" => {
                     let repo = ev.data.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -864,7 +908,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         status: "done".to_string(),
                         message: "已完成".to_string(),
                     };
-                    let _ = app.emit("download-progress", payload);
+                    state.events.emit_event(&app, "download-progress", &payload);
                 }
                 _ => {}
             }
@@ -938,8 +982,8 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let db = state.db.lock().await;
             let _ = db.update_task_state(&task_id, "audio", None, None);
         }
-        let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
-        let _ = app.emit("task-progress", json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
+        state.events.emit_event(app, "task-updated", &json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
+        state.events.emit_event(app, "task-progress", &json!({ "taskId": task_id, "state": "audio", "progress": 0 }));
 
         let src = PathBuf::from(&task.source_path);
         let ffmpeg_probe = ffmpeg_exe.clone();
@@ -996,9 +1040,11 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         let app_prog = app.clone();
         let tid_prog = task_id.clone();
         let extract_res = extract_audio_wav(&ffmpeg_exe, &src, &wav_path, duration_ms, cancel_rx, move |pct| {
-            let _ = app_prog.emit(
+            let st = app_prog.state::<AppState>();
+            st.events.emit_event(
+                &app_prog,
                 "task-progress",
-                json!({ "taskId": tid_prog, "state": "audio", "progress": pct }),
+                &json!({ "taskId": tid_prog, "state": "audio", "progress": pct }),
             );
         })
         .await;
@@ -1031,13 +1077,15 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let db = state.db.lock().await;
             let _ = db.update_task_waveform_and_cache(&task_id, duration_ms, &wf, &cache_str);
         }
-        let _ = app.emit(
+        state.events.emit_event(
+            app,
             "task-progress",
-            json!({ "taskId": task_id, "state": "audio", "progress": 100 }),
+            &json!({ "taskId": task_id, "state": "audio", "progress": 100 }),
         );
-        let _ = app.emit(
+        state.events.emit_event(
+            app,
             "task-waveform",
-            json!({ "taskId": task_id, "durationMs": duration_ms, "waveform": wf }),
+            &json!({ "taskId": task_id, "durationMs": duration_ms, "waveform": wf }),
         );
     }
 
@@ -1053,9 +1101,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             }
             let db = state.db.lock().await;
             let _ = db.update_task_state(&task_id, "paused", Some("ENV_ERROR"), Some(&err));
-            let _ = app.emit(
+            state.events.emit_event(
+                app,
                 "task-updated",
-                json!({ "taskId": task_id, "state": "paused", "errorMessage": err }),
+                &json!({ "taskId": task_id, "state": "paused", "errorMessage": err }),
             );
             return Err(err);
         }
@@ -1074,9 +1123,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let db = state.db.lock().await;
             let _ = db.update_task_total_segments(&task_id, parsed.len() as i64);
             let _ = db.update_task_state(&task_id, "asr", None, None);
-            let _ = app.emit(
+            state.events.emit_event(
+                app,
                 "task-vad-done",
-                json!({ "taskId": task_id, "totalSegments": parsed.len() }),
+                &json!({ "taskId": task_id, "totalSegments": parsed.len() }),
             );
         }
         parsed
@@ -1085,8 +1135,8 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let db = state.db.lock().await;
             let _ = db.update_task_state(&task_id, "vad", None, None);
         }
-        let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
-        let _ = app.emit("task-progress", json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
+        state.events.emit_event(app, "task-updated", &json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
+        state.events.emit_event(app, "task-progress", &json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
 
         let vad_val = match worker
             .call(
@@ -1132,9 +1182,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             let db = state.db.lock().await;
             let _ = db.update_task_total_segments(&task_id, parsed.len() as i64);
             let _ = db.update_task_state(&task_id, "asr", None, None);
-            let _ = app.emit(
+            state.events.emit_event(
+                app,
                 "task-vad-done",
-                json!({ "taskId": task_id, "totalSegments": parsed.len() }),
+                &json!({ "taskId": task_id, "totalSegments": parsed.len() }),
             );
         }
 
@@ -1151,9 +1202,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         let _ = db.update_task_elapsed(&task_id, elapsed_ms);
         let _ = db.update_task_state(&task_id, "done", Some("NO_SPEECH_DETECTED"), Some("未检测到有效人声"));
         let _ = db.set_task_archived(&task_id, true);
-        let _ = app.emit(
+        state.events.emit_event(
+            app,
             "task-completed",
-            json!({
+            &json!({
                 "taskId": task_id,
                 "elapsedMs": elapsed_ms,
                 "noSpeech": true,
@@ -1181,9 +1233,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             }
             let db = state.db.lock().await;
             let _ = db.update_task_state(&task_id, "paused", Some("ENV_ERROR"), Some(&err));
-            let _ = app.emit(
+            state.events.emit_event(
+                app,
                 "task-updated",
-                json!({ "taskId": task_id, "state": "paused", "errorMessage": err }),
+                &json!({ "taskId": task_id, "state": "paused", "errorMessage": err }),
             );
             return Err(err);
         }
@@ -1200,9 +1253,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             .unwrap_or(0);
         if idx == 0 {
             let _ = db.update_task_model_id(&task_id, &active_model_id);
-            let _ = app.emit(
+            state.events.emit_event(
+                app,
                 "task-updated",
-                json!({ "taskId": task_id, "modelId": active_model_id }),
+                &json!({ "taskId": task_id, "modelId": active_model_id }),
             );
         }
         idx
@@ -1270,9 +1324,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             }
 
             state.touch_last_used().await;
-            let _ = app.emit(
+            state.events.emit_event(
+                app,
                 "task-completed",
-                json!({
+                &json!({
                     "taskId": task_id,
                     "elapsedMs": elapsed_ms,
                     "noSpeech": false,
@@ -1309,9 +1364,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             if err.code == "CANCELLED" {
                 if existing.state != "cancel" && existing.state != "paused" {
                     let _ = db.update_task_state(&task_id, "paused", None, None);
-                    let _ = app.emit(
+                    state.events.emit_event(
+                        app,
                         "task-updated",
-                        json!({ "taskId": task_id, "state": "paused", "elapsedMs": elapsed_ms }),
+                        &json!({ "taskId": task_id, "state": "paused", "elapsedMs": elapsed_ms }),
                     );
                 }
                 Ok(())
@@ -1319,9 +1375,10 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
                 Ok(())
             } else {
                 let _ = db.update_task_state(&task_id, "error", Some(&err.code), Some(&err.message));
-                let _ = app.emit(
+                state.events.emit_event(
+                    app,
                     "task-updated",
-                    json!({
+                    &json!({
                         "taskId": task_id,
                         "state": "error",
                         "errorCode": err.code,
@@ -1339,9 +1396,10 @@ async fn fail_task(app: &AppHandle, task_id: &str, code: &str, message: &str) {
     let state = app.state::<AppState>();
     let db = state.db.lock().await;
     let _ = db.update_task_state(task_id, "error", Some(code), Some(message));
-    let _ = app.emit(
+    state.events.emit_event(
+        app,
         "task-updated",
-        json!({
+        &json!({
             "taskId": task_id,
             "state": "error",
             "errorCode": code,
@@ -1360,36 +1418,73 @@ async fn current_state_is_stopped_or_missing(app: &AppHandle, task_id: &str) -> 
 }
 
 pub fn spawn_background_monitors(app: AppHandle) {
-    // 1. GPU telemetry poller (1s when busy, 2s when idle)
+    // 1. GPU telemetry poller (1s when busy, 2s with GUI idle, 5s in headless idle)
     let app_gpu = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             let state = app_gpu.state::<AppState>();
             let busy = *state.queue_busy.lock().await;
-            let gpu = tauri::async_runtime::spawn_blocking(crate::preflight::query_gpu)
-                .await
-                .ok();
-            if let Some(telemetry) = gpu {
-                let _ = app_gpu.emit("gpu-telemetry", telemetry);
+            let has_gui = app_gpu.get_webview_window("main").is_some();
+            if has_gui || busy {
+                let gpu = tauri::async_runtime::spawn_blocking(crate::preflight::query_gpu)
+                    .await
+                    .ok();
+                if let Some(telemetry) = gpu {
+                    state.events.emit_event(&app_gpu, "gpu-telemetry", &telemetry);
+                }
             }
-            tokio::time::sleep(Duration::from_secs(if busy { 1 } else { 2 })).await;
+            let sleep_secs = if busy {
+                1
+            } else if has_gui {
+                2
+            } else {
+                5
+            };
+            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
     });
 
-    // 2. Idle auto-unload watcher
+    // 2. Idle auto-unload watcher + ephemeral headless auto-exit watchdog
     let app_idle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let state = app_idle.state::<AppState>();
+            if *state.shutting_down.lock().await {
+                continue;
+            }
             let model_status = state.model_state.lock().await.status.clone();
             let busy = *state.queue_busy.lock().await;
             let downloading = *state.download_active.lock().await;
+            let waiters = state.active_waiters.load(Ordering::Relaxed);
+            let cfg = state.config.lock().await.get();
+
+            // Ephemeral headless auto-exit overrides "never unload VRAM"
+            let runtime = state.runtime_info.lock().await.clone();
+            let has_gui = app_idle.get_webview_window("main").is_some();
+            if runtime.ephemeral && !has_gui && !busy && !downloading && waiters == 0 {
+                let has_pending = state
+                    .db
+                    .lock()
+                    .await
+                    .has_pending_queue_tasks()
+                    .unwrap_or(false);
+                if !has_pending {
+                    let last_vram = *state.last_used.lock().await;
+                    let last_api = *state.last_api_activity.lock().await;
+                    let latest = if last_api > last_vram { last_api } else { last_vram };
+                    let exit_dur = Duration::from_secs((cfg.ai_control.headless_idle_exit_minutes.max(1) as u64) * 60);
+                    if latest.elapsed() >= exit_dur {
+                        crate::core_service::graceful_shutdown(&app_idle, "无头后台闲置超时 · 正在释放显存并退出").await;
+                        break;
+                    }
+                }
+            }
+
             if model_status != "ready" || busy || downloading {
                 continue;
             }
-            let idle_min = state.config.lock().await.get().idle_unload_minutes;
-            let Some(minutes) = idle_min else {
+            let Some(minutes) = cfg.idle_unload_minutes else {
                 continue;
             };
             let elapsed = state.last_used.lock().await.elapsed();

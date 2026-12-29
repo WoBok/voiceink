@@ -14,6 +14,30 @@ export interface FillerTiers {
   phrase: boolean;
 }
 
+export interface AiControlConfig {
+  enabled: boolean;
+  allowHeadlessLaunch: boolean;
+  headlessIdleExitMinutes: number;
+  headlessShowTray: boolean;
+  allowDestructive: boolean;
+  fixedPort: number | null;
+  maxFilesPerDir: number;
+}
+
+export interface AiControlStatus {
+  enabled: boolean;
+  running: boolean;
+  mode: string;
+  ephemeral: boolean;
+  port: number;
+  host: string;
+  runtimePath: string;
+  allowDestructive: boolean;
+  warning: string | null;
+  cliPath: string | null;
+  mcpPath: string | null;
+}
+
 export interface AppConfig {
   version: number;
   loadPolicy: LoadPolicy;
@@ -34,6 +58,7 @@ export interface AppConfig {
   modelsDir: string;
   pythonPath: string;
   ffmpegPath: string;
+  aiControl: AiControlConfig;
 }
 
 export interface ConfigLoadOutcome {
