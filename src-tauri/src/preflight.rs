@@ -78,6 +78,7 @@ struct PythonProbe {
     torch_cuda_err: Option<String>,
     missing_deps: Vec<String>,
     deps_versions: String,
+    probe_error: Option<String>,
 }
 
 pub fn query_gpu() -> GpuTelemetry {
@@ -240,11 +241,12 @@ fn probe_python(py_path: &str) -> PythonProbe {
                 .map(String::from)
                 .collect(),
             deps_versions: String::new(),
+            probe_error: None,
         };
     }
 
     let script = r#"
-import json, platform, sys, importlib
+import json, platform, sys, importlib.util, importlib.metadata
 info = {
     "version": platform.python_version(),
     "is_x64": platform.machine().lower() in ("amd64", "x86_64") and sys.maxsize > 2**32,
@@ -268,8 +270,14 @@ except Exception as e:
 
 for pkg in ("funasr", "modelscope", "torchaudio", "soundfile", "numpy"):
     try:
-        m = importlib.import_module(pkg)
-        info["deps_versions"][pkg] = str(getattr(m, "__version__", "ok"))
+        if importlib.util.find_spec(pkg) is None:
+            info["missing_deps"].append(pkg)
+            continue
+        try:
+            ver = importlib.metadata.version(pkg)
+        except Exception:
+            ver = "ok"
+        info["deps_versions"][pkg] = str(ver)
     except Exception:
         info["missing_deps"].append(pkg)
 
@@ -283,7 +291,7 @@ print("__VOICEINK_JSON__" + json.dumps(info, ensure_ascii=False))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let Some(output) = run_command_with_timeout(cmd, Duration::from_secs(10)) else {
+    let Some(output) = run_command_with_timeout(cmd, Duration::from_secs(60)) else {
         return PythonProbe {
             path: py_path.to_string(),
             exists: true,
@@ -292,12 +300,10 @@ print("__VOICEINK_JSON__" + json.dumps(info, ensure_ascii=False))
             is_venv: false,
             torch_version: None,
             torch_cuda_ok: false,
-            torch_cuda_err: Some("Python 探测超时（>10s）".to_string()),
-            missing_deps: vec!["funasr", "modelscope", "torchaudio", "soundfile", "numpy"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            torch_cuda_err: None,
+            missing_deps: Vec::new(),
             deps_versions: String::new(),
+            probe_error: Some("Python 探测超时（>60s）".to_string()),
         };
     };
 
@@ -306,6 +312,13 @@ print("__VOICEINK_JSON__" + json.dumps(info, ensure_ascii=False))
         .lines()
         .find_map(|l| l.strip_prefix("__VOICEINK_JSON__"));
     let Some(raw) = json_line else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_err = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        let detail = if first_err.is_empty() {
+            "无法解析 Python 探测输出".to_string()
+        } else {
+            format!("无法解析 Python 探测输出（{}）", first_err)
+        };
         return PythonProbe {
             path: py_path.to_string(),
             exists: true,
@@ -314,12 +327,10 @@ print("__VOICEINK_JSON__" + json.dumps(info, ensure_ascii=False))
             is_venv: false,
             torch_version: None,
             torch_cuda_ok: false,
-            torch_cuda_err: Some("无法解析 Python 探测输出".to_string()),
-            missing_deps: vec!["funasr", "modelscope", "torchaudio", "soundfile", "numpy"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            torch_cuda_err: None,
+            missing_deps: Vec::new(),
             deps_versions: String::new(),
+            probe_error: Some(detail),
         };
     };
 
@@ -355,6 +366,7 @@ print("__VOICEINK_JSON__" + json.dumps(info, ensure_ascii=False))
         torch_cuda_err: val.get("torch_cuda_err").and_then(|v| v.as_str()).map(String::from),
         missing_deps,
         deps_versions,
+        probe_error: None,
     }
 }
 
@@ -366,7 +378,7 @@ fn is_supported_py_version(ver: &str) -> bool {
 }
 
 fn score_python_probe(p: &PythonProbe) -> i32 {
-    if !p.exists || p.version.is_empty() {
+    if !p.exists || p.probe_error.is_some() || p.version.is_empty() {
         return -100;
     }
     let mut score = 0;
@@ -662,7 +674,54 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
         }
     };
 
-    let (py_item, torch_item, deps_item, python_is_global) = match &selected_py {
+    let (py_item, torch_item, deps_item, python_is_global) =
+        build_python_check_items(selected_py.as_ref());
+
+    let ffmpeg_item = CheckItem {
+        key: "ffmpeg".to_string(),
+        title: "FFmpeg 命令行工具".to_string(),
+        ok: ff_ok,
+        warn: false,
+        detail: ff_detail,
+        code: ff_code,
+    };
+
+    let checks = vec![gpu_item, py_item, torch_item, deps_item, ffmpeg_item];
+    let passed = checks.iter().filter(|c| c.ok).count();
+    let total = checks.len();
+    let all_ok = passed == total;
+
+    let tools = ResolvedTools {
+        python_path: selected_py.as_ref().map(|p| p.path.clone()),
+        python_source,
+        ffmpeg_path,
+        ffmpeg_source,
+        models_dir: if models.active_dir.is_empty() {
+            None
+        } else {
+            Some(models.active_dir.clone())
+        },
+        models_source,
+        python_is_global,
+    };
+
+    let mut report = PreflightReport {
+        passed,
+        total,
+        all_ok,
+        checks,
+        gpu,
+        tools,
+        models,
+        agent_prompt: String::new(),
+        checked_at: chrono::Utc::now().timestamp_millis(),
+    };
+    report.agent_prompt = crate::prompt::build_agent_prompt(cfg, &report);
+    report
+}
+
+fn build_python_check_items(selected_py: Option<&PythonProbe>) -> (CheckItem, CheckItem, CheckItem, bool) {
+    match selected_py {
         None => (
             CheckItem {
                 key: "python".to_string(),
@@ -686,6 +745,33 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
                 ok: false,
                 warn: false,
                 detail: "待前置 Python 环境就绪后检测".to_string(),
+                code: "pending_python".to_string(),
+            },
+            false,
+        ),
+        Some(p) if p.probe_error.is_some() => (
+            CheckItem {
+                key: "python".to_string(),
+                title: "Python 3.10–3.12 x64 运行环境".to_string(),
+                ok: false,
+                warn: false,
+                detail: format!("{} · {}", p.probe_error.as_deref().unwrap_or("探测失败"), p.path),
+                code: "probe_failed".to_string(),
+            },
+            CheckItem {
+                key: "torch".to_string(),
+                title: "PyTorch CUDA 加速".to_string(),
+                ok: false,
+                warn: false,
+                detail: "前置 Python 探测未完成，无法检测".to_string(),
+                code: "pending_python".to_string(),
+            },
+            CheckItem {
+                key: "deps".to_string(),
+                title: "FunASR 核心依赖".to_string(),
+                ok: false,
+                warn: false,
+                detail: "前置 Python 探测未完成，无法检测".to_string(),
                 code: "pending_python".to_string(),
             },
             false,
@@ -784,49 +870,7 @@ pub fn run_preflight(cfg: &AppConfig) -> PreflightReport {
                 py_ok && !p.is_venv,
             )
         }
-    };
-
-    let ffmpeg_item = CheckItem {
-        key: "ffmpeg".to_string(),
-        title: "FFmpeg 命令行工具".to_string(),
-        ok: ff_ok,
-        warn: false,
-        detail: ff_detail,
-        code: ff_code,
-    };
-
-    let checks = vec![gpu_item, py_item, torch_item, deps_item, ffmpeg_item];
-    let passed = checks.iter().filter(|c| c.ok).count();
-    let total = checks.len();
-    let all_ok = passed == total;
-
-    let tools = ResolvedTools {
-        python_path: selected_py.as_ref().map(|p| p.path.clone()),
-        python_source,
-        ffmpeg_path,
-        ffmpeg_source,
-        models_dir: if models.active_dir.is_empty() {
-            None
-        } else {
-            Some(models.active_dir.clone())
-        },
-        models_source,
-        python_is_global,
-    };
-
-    let mut report = PreflightReport {
-        passed,
-        total,
-        all_ok,
-        checks,
-        gpu,
-        tools,
-        models,
-        agent_prompt: String::new(),
-        checked_at: chrono::Utc::now().timestamp_millis(),
-    };
-    report.agent_prompt = crate::prompt::build_agent_prompt(cfg, &report);
-    report
+    }
 }
 
 fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
@@ -872,5 +916,54 @@ mod tests {
         assert!(is_supported_py_version("3.12.9"));
         assert!(!is_supported_py_version("3.9.13"));
         assert!(!is_supported_py_version("3.13.1"));
+    }
+
+    #[test]
+    fn probe_error_avoids_cascading_false_negatives() {
+        let timed_out = PythonProbe {
+            path: r"E:\Env\venv\Scripts\python.exe".to_string(),
+            exists: true,
+            version: String::new(),
+            is_x64: false,
+            is_venv: false,
+            torch_version: None,
+            torch_cuda_ok: false,
+            torch_cuda_err: None,
+            missing_deps: Vec::new(),
+            deps_versions: String::new(),
+            probe_error: Some("Python 探测超时（>60s）".to_string()),
+        };
+        let (py, torch, deps, is_global) = build_python_check_items(Some(&timed_out));
+        assert!(!py.ok);
+        assert_eq!(py.code, "probe_failed");
+        assert!(py.detail.contains("Python 探测超时（>60s）"));
+        assert!(!py.detail.contains("非 64 位 Python（）"));
+        assert_eq!(torch.code, "pending_python");
+        assert_eq!(deps.code, "pending_python");
+        assert!(!is_global);
+        assert_eq!(score_python_probe(&timed_out), -100);
+    }
+
+    #[test]
+    fn live_user_config_preflight_if_present() {
+        let cfg_path = crate::paths::config_path();
+        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+            return;
+        };
+        let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) else {
+            return;
+        };
+        if cfg.python_path.trim().is_empty() {
+            return;
+        }
+        let start = Instant::now();
+        let report = run_preflight(&cfg);
+        let elapsed = start.elapsed();
+        assert!(
+            report.all_ok,
+            "Expected 5/5 pass for live config, got {}/{} in {:?}: {:?}",
+            report.passed, report.total, elapsed, report.checks
+        );
+        assert!(elapsed < Duration::from_secs(60));
     }
 }
