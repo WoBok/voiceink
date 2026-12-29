@@ -112,10 +112,14 @@ impl Database {
         )
         .map_err(|e| format!("初始化数据库结构失败: {}", e))?;
 
-        // Mark any previously interrupted active tasks as paused on restart
+        // Mark any previously interrupted active tasks as paused and unarchive any non-done tasks on restart
         let now = now_ms();
         let _ = conn.execute(
-            "UPDATE tasks SET state = 'paused', updated_at = ?1 WHERE state IN ('audio', 'vad', 'asr')",
+            "UPDATE tasks SET is_archived = 0, state = 'paused', updated_at = ?1 WHERE state IN ('audio', 'vad', 'asr')",
+            params![now],
+        );
+        let _ = conn.execute(
+            "UPDATE tasks SET is_archived = 0, updated_at = ?1 WHERE is_archived = 1 AND state != 'done'",
             params![now],
         );
 
@@ -880,6 +884,62 @@ mod tests {
 
         let orphans_after_second = db.delete_tasks_by_ids(&["c1".to_string()]).unwrap();
         assert_eq!(orphans_after_second, vec![shared_cache]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_recovery_unarchives_non_done_tasks() {
+        let dir = std::env::temp_dir().join(format!("voiceink_recover_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+
+        {
+            let db = Database::open(&db_file).unwrap();
+            let active_bad = TaskRecord {
+                id: "stuck_asr".into(),
+                parent_task_id: None,
+                file_name: "stuck.mp4".into(),
+                source_path: r"D:\Videos\stuck.mp4".into(),
+                source_dir: r"D:\Videos".into(),
+                file_size_bytes: 100,
+                duration_ms: 1000,
+                state: "asr".into(),
+                error_code: None,
+                error_message: None,
+                total_segments: 10,
+                done_segments: 0,
+                elapsed_ms: 0,
+                hotwords: None,
+                waveform: vec![],
+                saved_paths: vec![],
+                cache_dir: None,
+                is_archived: true,
+                created_at: 1000,
+                updated_at: 1000,
+                char_count: 0,
+                vad_segments: None,
+            };
+            let genuine_done = TaskRecord {
+                id: "real_done".into(),
+                state: "done".into(),
+                is_archived: true,
+                file_name: "done.mp4".into(),
+                source_path: r"D:\Videos\done.mp4".into(),
+                ..active_bad.clone()
+            };
+            db.insert_task(&active_bad).unwrap();
+            db.insert_task(&genuine_done).unwrap();
+        }
+
+        let db = Database::open(&db_file).unwrap();
+        let stuck = db.get_task("stuck_asr").unwrap().unwrap();
+        assert_eq!(stuck.state, "paused");
+        assert!(!stuck.is_archived);
+
+        let done = db.get_task("real_done").unwrap().unwrap();
+        assert_eq!(done.state, "done");
+        assert!(done.is_archived);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

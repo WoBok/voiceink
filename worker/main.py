@@ -175,8 +175,7 @@ def _handle_run_vad(req_id: str, params: dict[str, Any]) -> None:
         if is_cancelled(task_id):
             send_err(req_id, "CANCELLED", "任务已取消")
             return
-        emit_event("vad_done", {"segments": segments}, task_id=task_id)
-        send_ok(req_id, {"count": len(segments)})
+        send_ok(req_id, {"count": len(segments), "segments": segments})
     except Exception as exc:
         code, message = _classify_exception(exc)
         send_err(req_id, code, message, traceback.format_exc())

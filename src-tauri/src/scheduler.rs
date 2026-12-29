@@ -4,7 +4,7 @@ use crate::export::auto_save_task;
 use crate::media::{cleanup_cache, compute_waveform_bins, extract_audio_wav, probe_media, AudioExtractError};
 use crate::paths::cache_dir;
 use crate::preflight::{check_models, resolve_ffmpeg, run_preflight, ASR_REPO_ID, VAD_REPO_ID};
-use crate::worker::{WorkerClient, WorkerEvent};
+use crate::worker::{WorkerClient, WorkerStreamItem};
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
@@ -317,39 +317,19 @@ impl AppState {
     }
 }
 
-fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerEvent>) {
+fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStreamItem>) {
     tauri::async_runtime::spawn(async move {
         let mut last_para_chars: usize = 0;
-        while let Some(ev) = rx.recv().await {
+        while let Some(item) = rx.recv().await {
+            let ev = match item {
+                WorkerStreamItem::Flush(tx) => {
+                    let _ = tx.send(());
+                    continue;
+                }
+                WorkerStreamItem::Event(ev) => ev,
+            };
             let state = app.state::<AppState>();
             match ev.event.as_str() {
-                "vad_done" => {
-                    if let Some(tid) = ev.task_id.clone() {
-                        let segments: Vec<[i64; 2]> = ev
-                            .data
-                            .get("segments")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok())
-                            .unwrap_or_default();
-                        let cache_path = cache_dir().join(&tid).join("vad.json");
-                        if let Some(parent) = cache_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if let Ok(json_str) = serde_json::to_string(&segments) {
-                            let _ = std::fs::write(&cache_path, json_str);
-                        }
-                        let total = segments.len() as i64;
-                        {
-                            let db = state.db.lock().await;
-                            let _ = db.update_task_total_segments(&tid, total);
-                            let _ = db.update_task_state(&tid, "asr", None, None);
-                        }
-                        last_para_chars = 0;
-                        let _ = app.emit(
-                            "task-vad-done",
-                            json!({ "taskId": tid, "totalSegments": total }),
-                        );
-                    }
-                }
                 "asr_batch" => {
                     if let Some(tid) = ev.task_id.clone() {
                         let oom_fallback = ev
@@ -365,12 +345,21 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerEvent>
                             .unwrap_or_default();
 
                         let mut db = state.db.lock().await;
+                        let Some(task_row) = db.get_task(&tid).ok().flatten() else {
+                            continue;
+                        };
+                        if matches!(task_row.state.as_str(), "cancel" | "done") {
+                            continue;
+                        }
                         let (mut prev_end, mut prev_para, mut prev_text) = match db.get_last_segment_info(&tid) {
                             Ok(Some((_, e, p, t))) => {
                                 last_para_chars = db.paragraph_char_len(&tid, p).unwrap_or(0);
                                 (Some(e), p, t)
                             }
-                            _ => (None, 0, String::new()),
+                            _ => {
+                                last_para_chars = 0;
+                                (None, 0, String::new())
+                            }
                         };
 
                         let mut batch_records = Vec::new();
@@ -628,13 +617,15 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
     let segments: Vec<[i64; 2]> = if vad_path.is_file() {
         let content = std::fs::read_to_string(&vad_path).unwrap_or_default();
         let parsed: Vec<[i64; 2]> = serde_json::from_str(&content).unwrap_or_default();
-        let db = state.db.lock().await;
-        let _ = db.update_task_total_segments(&task_id, parsed.len() as i64);
-        let _ = db.update_task_state(&task_id, "asr", None, None);
-        let _ = app.emit(
-            "task-vad-done",
-            json!({ "taskId": task_id, "totalSegments": parsed.len() }),
-        );
+        if !parsed.is_empty() {
+            let db = state.db.lock().await;
+            let _ = db.update_task_total_segments(&task_id, parsed.len() as i64);
+            let _ = db.update_task_state(&task_id, "asr", None, None);
+            let _ = app.emit(
+                "task-vad-done",
+                json!({ "taskId": task_id, "totalSegments": parsed.len() }),
+            );
+        }
         parsed
     } else {
         {
@@ -643,7 +634,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
         }
         let _ = app.emit("task-updated", json!({ "taskId": task_id, "state": "vad", "progress": 0 }));
 
-        let vad_res = worker
+        let vad_val = match worker
             .call(
                 "run_vad",
                 json!({
@@ -652,18 +643,45 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
                     "max_single_segment_ms": 30000
                 }),
             )
-            .await;
-
-        if let Err(err) = vad_res {
-            if err.code == "CANCELLED" {
-                return Ok(());
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if err.code == "CANCELLED" {
+                    return Ok(());
+                }
+                fail_task(app, &task_id, &err.code, &err.message).await;
+                return Err(err.message);
             }
-            fail_task(app, &task_id, &err.code, &err.message).await;
-            return Err(err.message);
+        };
+
+        if current_state_is_stopped_or_missing(app, &task_id).await {
+            return Ok(());
         }
 
-        let content = std::fs::read_to_string(&vad_path).unwrap_or_default();
-        serde_json::from_str(&content).unwrap_or_default()
+        let parsed: Vec<[i64; 2]> = vad_val
+            .get("segments")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        if let Some(parent) = vad_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json_str) = serde_json::to_string(&parsed) {
+            let _ = std::fs::write(&vad_path, json_str);
+        }
+
+        if !parsed.is_empty() {
+            let db = state.db.lock().await;
+            let _ = db.update_task_total_segments(&task_id, parsed.len() as i64);
+            let _ = db.update_task_state(&task_id, "asr", None, None);
+            let _ = app.emit(
+                "task-vad-done",
+                json!({ "taskId": task_id, "totalSegments": parsed.len() }),
+            );
+        }
+
+        parsed
     };
 
     if current_state_is_stopped_or_missing(app, &task_id).await {
@@ -720,6 +738,9 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             }),
         )
         .await;
+
+    // Guarantee all queued asr_batch events are persisted to SQLite before reading/saving/archiving
+    worker.flush_events().await;
 
     let elapsed_ms = base_elapsed + started.elapsed().as_millis() as i64;
 

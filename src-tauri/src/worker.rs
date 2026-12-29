@@ -29,6 +29,11 @@ pub struct WorkerEvent {
     pub data: Value,
 }
 
+pub enum WorkerStreamItem {
+    Event(WorkerEvent),
+    Flush(oneshot::Sender<()>),
+}
+
 #[cfg(windows)]
 struct JobObject(windows_sys::Win32::Foundation::HANDLE);
 
@@ -100,6 +105,7 @@ pub struct WorkerClient {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Option<Child>>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>>,
+    event_tx: mpsc::UnboundedSender<WorkerStreamItem>,
     seq: AtomicU64,
     #[cfg(windows)]
     _job: Option<JobObject>,
@@ -126,7 +132,7 @@ impl WorkerClient {
     pub async fn spawn(
         python_exe: &str,
         script_path: &PathBuf,
-        event_tx: mpsc::UnboundedSender<WorkerEvent>,
+        event_tx: mpsc::UnboundedSender<WorkerStreamItem>,
     ) -> Result<Self, String> {
         let mut cmd = tokio::process::Command::new(python_exe);
         apply_no_window_tokio(&mut cmd);
@@ -194,6 +200,7 @@ impl WorkerClient {
 
         // Spawn stdout NDJSON reader task (byte-safe)
         let pending_clone = Arc::clone(&pending);
+        let event_tx_reader = event_tx.clone();
         tauri::async_runtime::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
@@ -251,11 +258,11 @@ impl WorkerClient {
                             .and_then(|v| v.as_str())
                             .map(String::from);
                         let data = parsed.get("data").cloned().unwrap_or(Value::Null);
-                        let _ = event_tx.send(WorkerEvent {
+                        let _ = event_tx_reader.send(WorkerStreamItem::Event(WorkerEvent {
                             event,
                             task_id,
                             data,
-                        });
+                        }));
                     }
                     _ => {}
                 }
@@ -276,10 +283,18 @@ impl WorkerClient {
             stdin: Arc::new(Mutex::new(stdin)),
             child: Arc::new(Mutex::new(Some(child))),
             pending,
+            event_tx,
             seq: AtomicU64::new(1),
             #[cfg(windows)]
             _job: job,
         })
+    }
+
+    pub async fn flush_events(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.event_tx.send(WorkerStreamItem::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
