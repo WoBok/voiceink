@@ -1,7 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
 import type { ExportFormat, SegmentRecord, TaskRecord } from '../types/ipc';
+import { copyText } from '../utils/clipboard';
 import { fileStem, formatClock, formatSrtStamp, wordsFromText } from '../utils/format';
 import { Icon } from './Icons';
 import { renderStateTag } from './TaskList';
@@ -46,7 +46,15 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   const [newWord, setNewWord] = useState('');
   const [exportOpen, setExportOpen] = useState<{ x: number; y: number } | null>(null);
   const [matchCursor, setMatchCursor] = useState(0);
+  const [copiedFull, setCopiedFull] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
 
   const paragraphs = useMemo(() => {
     const groups = new Map<number, SegmentRecord[]>();
@@ -105,8 +113,15 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
 
   const handleCopyFull = async () => {
     if (!plainFullText) return;
-    await writeText(plainFullText);
-    onToast('已复制全文');
+    try {
+      await copyText(plainFullText);
+      setCopiedFull(true);
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopiedFull(false), 1800);
+      onToast('已复制全文');
+    } catch (e) {
+      onToast(`复制失败：${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const handleExportPick = async (format: ExportFormat) => {
@@ -237,8 +252,8 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
           disabled={segments.length === 0}
           onClick={handleCopyFull}
         >
-          <Icon name="copy" />
-          复制全文
+          <Icon name={copiedFull ? 'check' : 'copy'} />
+          {copiedFull ? '已复制' : '复制全文'}
         </button>
 
         <button
@@ -363,8 +378,12 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                   title="复制本行"
                   aria-label="复制本行"
                   onClick={async () => {
-                    await writeText(seg.editedText);
-                    onToast('已复制本行');
+                    try {
+                      await copyText(seg.editedText);
+                      onToast('已复制本行');
+                    } catch (e) {
+                      onToast(`复制失败：${e instanceof Error ? e.message : String(e)}`);
+                    }
                   }}
                 >
                   <Icon name="copy" />

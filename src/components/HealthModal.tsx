@@ -1,6 +1,6 @@
-import React from 'react';
-import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import React, { useEffect, useRef, useState } from 'react';
 import type { PreflightReport } from '../types/ipc';
+import { copyText } from '../utils/clipboard';
 import { Icon } from './Icons';
 
 interface HealthModalProps {
@@ -20,6 +20,15 @@ export const HealthModal: React.FC<HealthModalProps> = ({
   onClose,
   onToast,
 }) => {
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
+
   const missing = report ? !report.allOk : false;
   const noticeText = checking
     ? '正在热重载配置并检测本地环境…'
@@ -32,9 +41,19 @@ export const HealthModal: React.FC<HealthModalProps> = ({
         : `${report.passed}/${report.total} 通过 · 需要修复 ${report.total - report.passed} 项依赖`;
 
   const handleCopyPrompt = async () => {
-    if (!report?.agentPrompt) return;
-    await writeText(report.agentPrompt);
-    onToast('已复制完整修复提示词，可粘贴给本地 Agent');
+    if (!report?.agentPrompt) {
+      onToast('暂无可复制的修复提示词');
+      return;
+    }
+    try {
+      await copyText(report.agentPrompt);
+      setCopied(true);
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2200);
+      onToast('已复制完整修复提示词，可粘贴给本地 Agent');
+    } catch (e) {
+      onToast(`复制失败：${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   return (
@@ -82,8 +101,8 @@ export const HealthModal: React.FC<HealthModalProps> = ({
                 将修复提示词交给本地编程 Agent，修复完成后它会自动回写 config.json；回到这里点击「重新检测」即可闭环。
               </small>
               <button type="button" className="primary" onClick={handleCopyPrompt}>
-                <Icon name="copy" />
-                一键复制给 Agent 修复
+                <Icon name={copied ? 'check' : 'copy'} />
+                {copied ? '已复制修复提示词，可直接粘贴给 Agent' : '一键复制给 Agent 修复'}
               </button>
               <details>
                 <summary>查看完整 Markdown 修复提示词</summary>
