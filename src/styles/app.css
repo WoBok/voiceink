@@ -730,11 +730,33 @@ textarea::placeholder {
   padding: 0 var(--pad) 16px;
   gap: 8px;
   border-bottom: 1px solid var(--line);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .toolbar > button {
   font-size: var(--sm);
+}
+
+.toolbar > button.active-pill {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--rim));
+  color: var(--strong);
+  font-weight: 600;
+}
+
+.toolbar > button.active-pill:hover:enabled {
+  background: var(--pressed);
+}
+
+.btn-badge {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--blue) 16%, transparent);
+  color: var(--strong);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .seg {
@@ -762,9 +784,56 @@ textarea::placeholder {
 }
 
 .find-box {
-  flex: 1.4 1 140px;
+  flex: 1.4 1 172px;
+  min-width: 148px;
   max-width: 260px;
   margin-left: auto;
+  flex-wrap: nowrap;
+}
+
+.find-box input[type='search'] {
+  flex: 1 1 0;
+  min-width: 44px;
+  width: auto;
+}
+
+.find-count {
+  flex: none;
+  white-space: nowrap;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1220px) {
+  .toolbar {
+    gap: 6px;
+  }
+  .toolbar > button {
+    padding-inline: 9px;
+  }
+  .toolbar .hide-md {
+    display: none;
+  }
+  .find-box {
+    flex: 1 1 132px;
+    min-width: 120px;
+    max-width: 240px;
+  }
+}
+
+@media (max-width: 1060px) {
+  .toolbar .hide-sm {
+    display: none;
+  }
+  .seg button {
+    padding-inline: 9px;
+  }
+  .toolbar > button.primary {
+    padding-inline: 10px;
+  }
+  .find-box {
+    min-width: 108px;
+  }
 }
 
 .text-area {
@@ -789,14 +858,18 @@ textarea::placeholder {
 
 .sentence {
   cursor: text;
-  border-radius: 3px;
-  outline-offset: 3px;
+  border-radius: 4px;
+  padding: 1px 0;
   white-space: pre-wrap;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background var(--fast);
 }
 
 .sentence:focus {
-  outline: 1px solid var(--dash);
+  outline: none;
   background: var(--drop);
+  box-shadow: inset 0 0 0 1px var(--dash);
 }
 
 mark {
@@ -1030,6 +1103,128 @@ mark.hit {
   padding: 16px;
   display: grid;
   gap: 14px;
+}
+
+.fillerbox {
+  width: 380px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+
+.fillerbox .switch-row {
+  font-size: var(--sm);
+  cursor: pointer;
+}
+
+.tier-list {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--sub);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.tier-list label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--sm);
+  cursor: pointer;
+}
+
+.tier-list label input {
+  margin-top: 3px;
+  flex: none;
+}
+
+.tier-list label.disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+
+.tier-list small {
+  display: block;
+  font-size: var(--tiny);
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.rule-adv summary {
+  font-size: var(--sm);
+  color: var(--strong);
+  cursor: pointer;
+  width: fit-content;
+}
+
+.rule-help {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+
+.rule-help small {
+  font-size: var(--tiny);
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.rule-examples {
+  display: grid;
+  gap: 6px;
+}
+
+.rule-ex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  background: var(--sub);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: var(--tiny);
+}
+
+.rule-ex > span {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.rule-ex code {
+  font: 11.5px/1.4 var(--mono);
+  color: var(--body);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 2px 6px;
+  user-select: text;
+  -webkit-user-select: text;
+  white-space: nowrap;
+}
+
+.rule-adv textarea {
+  margin-top: 8px;
+  font: var(--tiny)/1.6 var(--mono);
+  min-height: 68px;
+}
+
+.filler-stat {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--tint);
+  color: var(--strong);
+  font-size: var(--tiny);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.filler-stat.off {
+  background: var(--sub);
+  color: var(--muted);
 }
 
 .tokens {

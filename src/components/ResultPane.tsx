@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { save } from '@tauri-apps/plugin-dialog';
-import type { ExportFormat, SegmentRecord, TaskRecord } from '../types/ipc';
+import type { AppConfig, ExportFormat, SegmentRecord, TaskRecord } from '../types/ipc';
 import { copyText } from '../utils/clipboard';
+import {
+  cleanSentence,
+  computeTaskFilterStats,
+  fillerOptionsFromConfig,
+} from '../utils/filler';
 import { fileStem, formatClock, formatSrtStamp, wordsFromText } from '../utils/format';
 import { Icon } from './Icons';
 import { renderStateTag } from './TaskList';
@@ -10,7 +15,9 @@ interface ResultPaneProps {
   task: TaskRecord | null;
   segments: SegmentRecord[];
   audioProgress: number;
-  globalHotwords: string;
+  config: AppConfig;
+  onSaveConfig: (next: AppConfig) => Promise<void>;
+  onUpdateTaskHotwords: (task: TaskRecord, hotwords: string[]) => Promise<void>;
   onUpdateSegment: (idx: number, text: string) => void;
   onPauseResume: (task: TaskRecord) => void;
   onRequeue: (task: TaskRecord) => void;
@@ -37,7 +44,9 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   task,
   segments,
   audioProgress,
-  globalHotwords,
+  config,
+  onSaveConfig,
+  onUpdateTaskHotwords,
   onUpdateSegment,
   onPauseResume,
   onRequeue,
@@ -54,6 +63,8 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
   const [hotOpen, setHotOpen] = useState<{ x: number; y: number } | null>(null);
   const [hotDraft, setHotDraft] = useState<string[]>([]);
   const [newWord, setNewWord] = useState('');
+  const [fillerOpen, setFillerOpen] = useState<{ x: number; y: number } | null>(null);
+  const [newFillerWord, setNewFillerWord] = useState('');
   const [exportOpen, setExportOpen] = useState<{ x: number; y: number } | null>(null);
   const [matchCursor, setMatchCursor] = useState(0);
   const [copiedFull, setCopiedFull] = useState(false);
@@ -66,22 +77,85 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
     };
   }, []);
 
+  // Close popovers on outside click or Escape
+  useEffect(() => {
+    if (!hotOpen && !fillerOpen && !exportOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest('.popup') || target.closest('[data-pop-trigger]')) return;
+      setHotOpen(null);
+      setFillerOpen(null);
+      setExportOpen(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHotOpen(null);
+        setFillerOpen(null);
+        setExportOpen(null);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [hotOpen, fillerOpen, exportOpen]);
+
+  // Ctrl+C on focused sentence without dragged selection copies the entire sentence
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'c') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (!activeEl || !activeEl.matches('.sentence')) return;
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+      const text = activeEl.textContent?.trim();
+      if (!text) return;
+      e.preventDefault();
+      copyText(text)
+        .then(() => onToast('已复制当前句'))
+        .catch((err) => onToast(`复制失败：${err instanceof Error ? err.message : String(err)}`));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onToast]);
+
+  const fillerOpts = useMemo(() => fillerOptionsFromConfig(config), [config]);
+
+  const filterStats = useMemo(
+    () => computeTaskFilterStats(segments, fillerOpts),
+    [segments, fillerOpts],
+  );
+
+  const displayedSegments = useMemo(
+    () =>
+      segments
+        .map((seg) => ({
+          seg,
+          displayText: cleanSentence(seg.editedText, fillerOpts).text,
+        }))
+        .filter((x) => x.displayText.length > 0),
+    [segments, fillerOpts],
+  );
+
   const paragraphs = useMemo(() => {
-    const groups = new Map<number, SegmentRecord[]>();
-    for (const seg of segments) {
-      const list = groups.get(seg.paragraphIdx) ?? [];
-      list.push(seg);
-      groups.set(seg.paragraphIdx, list);
+    const groups = new Map<number, Array<{ seg: SegmentRecord; displayText: string }>>();
+    for (const item of displayedSegments) {
+      const list = groups.get(item.seg.paragraphIdx) ?? [];
+      list.push(item);
+      groups.set(item.seg.paragraphIdx, list);
     }
     return Array.from(groups.entries()).sort((a, b) => a[0] - b[0]);
-  }, [segments]);
+  }, [displayedSegments]);
 
   const matchCount = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return 0;
     let total = 0;
-    for (const seg of segments) {
-      const t = seg.editedText.toLowerCase();
+    for (const item of displayedSegments) {
+      const t = item.displayText.toLowerCase();
       let idx = 0;
       while ((idx = t.indexOf(q, idx)) !== -1) {
         total += 1;
@@ -89,7 +163,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
       }
     }
     return total;
-  }, [segments, query]);
+  }, [displayedSegments, query]);
 
   if (!task) {
     return (
@@ -124,7 +198,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
             : 0;
 
   const plainFullText = paragraphs
-    .map(([, list]) => list.map((s) => s.editedText.trim()).filter(Boolean).join(''))
+    .map(([, list]) => list.map((x) => x.displayText.trim()).filter(Boolean).join(''))
     .join('\n\n');
 
   const charCount = [...plainFullText.replace(/\s/g, '')].length;
@@ -156,21 +230,66 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
 
   const handleOpenHot = (e: React.MouseEvent<HTMLButtonElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const seed = task.hotwords ?? wordsFromText(globalHotwords);
+    const seed = task.hotwords ?? wordsFromText(config.globalHotwords);
     setHotDraft([...seed]);
     setNewWord('');
     setExportOpen(null);
-    setHotOpen({
-      x: Math.max(12, Math.min(rect.right - 348, window.innerWidth - 364)),
-      y: rect.bottom + 8,
-    });
+    setFillerOpen(null);
+    setHotOpen((prev) =>
+      prev
+        ? null
+        : {
+            x: Math.max(12, Math.min(rect.right - 348, window.innerWidth - 364)),
+            y: rect.bottom + 8,
+          },
+    );
+  };
+
+  const handleOpenFiller = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setNewFillerWord('');
+    setHotOpen(null);
+    setExportOpen(null);
+    setFillerOpen((prev) =>
+      prev
+        ? null
+        : {
+            x: Math.max(12, Math.min(rect.right - 380, window.innerWidth - 396)),
+            y: rect.bottom + 8,
+          },
+    );
+  };
+
+  const persistHotwords = async (next: string[]) => {
+    setHotDraft(next);
+    try {
+      await onUpdateTaskHotwords(task, next);
+    } catch (e) {
+      onToast(String(e));
+    }
   };
 
   const addDraftWords = () => {
     const added = wordsFromText(newWord);
     if (!added.length) return;
-    setHotDraft((prev) => Array.from(new Set([...prev, ...added])));
+    const next = Array.from(new Set([...hotDraft, ...added]));
     setNewWord('');
+    void persistHotwords(next);
+  };
+
+  const fillerWordsList = wordsFromText(config.fillerWords || '');
+
+  const patchFillerConfig = (partial: Partial<AppConfig>) => {
+    const next: AppConfig = { ...config, ...partial };
+    void onSaveConfig(next).catch(() => {});
+  };
+
+  const addFillerWord = () => {
+    const added = wordsFromText(newFillerWord);
+    if (!added.length) return;
+    const next = Array.from(new Set([...fillerWordsList, ...added]));
+    setNewFillerWord('');
+    patchFillerConfig({ fillerWords: next.join('\n') });
   };
 
   const handleJumpMatch = () => {
@@ -222,18 +341,22 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
           <button
             type="button"
             className={view === 'plain' ? 'active' : ''}
+            title="纯文本视图"
+            aria-label="纯文本视图"
             onClick={() => setView('plain')}
           >
             <Icon name="text" />
-            纯文本
+            <span className="hide-sm">纯文本</span>
           </button>
           <button
             type="button"
             className={view === 'timeline' ? 'active' : ''}
+            title="时间轴视图"
+            aria-label="时间轴视图"
             onClick={() => setView('timeline')}
           >
             <Icon name="list" />
-            时间轴
+            <span className="hide-sm">时间轴</span>
           </button>
         </div>
 
@@ -255,39 +378,73 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
             aria-label="搜索正文，回车跳转下一处"
           />
           {query.trim() && (
-            <span className="tiny muted">{matchCount} 处</span>
+            <span className="tiny find-count">{matchCount} 处</span>
           )}
         </label>
 
-        <button type="button" className="outline" onClick={handleOpenHot}>
+        <button
+          type="button"
+          data-pop-trigger="filler"
+          className={`outline${config.fillerOn ? ' active-pill' : ''}`}
+          title={
+            config.fillerOn
+              ? filterStats.removed > 0
+                ? `口水词过滤 · 本篇已过滤 ${filterStats.removed} 处`
+                : '口水词过滤 · 已开启'
+              : '口水词过滤 · 已关闭'
+          }
+          aria-label="口水词过滤"
+          onClick={handleOpenFiller}
+        >
+          <Icon name="filter" />
+          <span className="hide-md">过滤</span>
+          {config.fillerOn && filterStats.removed > 0 && (
+            <span className="btn-badge">{filterStats.removed}</span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          data-pop-trigger="hot"
+          className="outline"
+          title="任务热词"
+          aria-label="任务热词"
+          onClick={handleOpenHot}
+        >
           <Icon name="fire" />
-          热词
+          <span className="hide-md">热词</span>
         </button>
 
         <button
           type="button"
           className="primary"
           disabled={segments.length === 0}
+          title={copiedFull ? '已复制' : '复制全文'}
+          aria-label="复制全文"
           onClick={handleCopyFull}
         >
           <Icon name={copiedFull ? 'check' : 'copy'} />
-          {copiedFull ? '已复制' : '复制全文'}
+          <span className="hide-sm">{copiedFull ? '已复制' : '复制全文'}</span>
         </button>
 
         <button
           type="button"
+          data-pop-trigger="export"
           className="outline"
           disabled={segments.length === 0}
+          title="导出文稿"
+          aria-label="导出文稿"
           onClick={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             setHotOpen(null);
+            setFillerOpen(null);
             setExportOpen((prev) =>
               prev ? null : { x: Math.max(12, rect.right - 190), y: rect.bottom + 8 },
             );
           }}
         >
           <Icon name="download" />
-          导出
+          <span className="hide-md">导出</span>
           <Icon name="down" />
         </button>
       </div>
@@ -389,47 +546,58 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
             )}
           </div>
         ) : view === 'plain' ? (
-          <div className="copy-body">
-            {paragraphs.map(([pIdx, segs], gi) => (
-              <p key={pIdx} className="paragraph">
-                {segs.map((seg) => (
-                  <span
-                    key={seg.idx}
-                    className="sentence"
-                    contentEditable
-                    suppressContentEditableWarning
-                    onFocus={(e) => {
-                      e.currentTarget.dataset.old = seg.editedText;
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing) return;
-                      if (e.key === 'Escape') {
-                        e.currentTarget.textContent = e.currentTarget.dataset.old ?? seg.editedText;
-                        e.currentTarget.blur();
-                      }
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        e.currentTarget.blur();
-                      }
-                    }}
-                    onBlur={(e) => {
-                      const next = e.currentTarget.textContent ?? '';
-                      if (next !== seg.editedText) {
-                        onUpdateSegment(seg.idx, next);
-                        onToast('已保存修改');
-                      }
-                    }}
-                  >
-                    {highlightText(seg.editedText, query)}
-                  </span>
-                ))}
-                {busy && gi === paragraphs.length - 1 && <span className="tail" />}
-              </p>
-            ))}
+          displayedSegments.length === 0 ? (
+            <div className="empty">
+              <p className="small">开启口水词过滤后，当前片段均为空白语气词</p>
+            </div>
+          ) : (
+            <div className="copy-body">
+              {paragraphs.map(([pIdx, items], gi) => (
+                <p key={pIdx} className="paragraph">
+                  {items.map(({ seg, displayText }) => (
+                    <span
+                      key={seg.idx}
+                      className="sentence"
+                      contentEditable
+                      suppressContentEditableWarning
+                      onFocus={(e) => {
+                        e.currentTarget.dataset.old = displayText;
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === 'Escape') {
+                          e.currentTarget.textContent = e.currentTarget.dataset.old ?? displayText;
+                          e.currentTarget.blur();
+                        }
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const prev = e.currentTarget.dataset.old ?? displayText;
+                        const next = e.currentTarget.textContent ?? '';
+                        if (next !== prev) {
+                          onUpdateSegment(seg.idx, next);
+                          onToast('已保存修改');
+                        }
+                      }}
+                    >
+                      {highlightText(displayText, query)}
+                    </span>
+                  ))}
+                  {busy && gi === paragraphs.length - 1 && <span className="tail" />}
+                </p>
+              ))}
+            </div>
+          )
+        ) : displayedSegments.length === 0 ? (
+          <div className="empty">
+            <p className="small">开启口水词过滤后，当前片段均为空白语气词</p>
           </div>
         ) : (
           <div className="copy-body">
-            {segments.map((seg) => (
+            {displayedSegments.map(({ seg, displayText }) => (
               <div key={seg.idx} className="line">
                 <time>{formatSrtStamp(seg.startMs)}</time>
                 <span
@@ -437,12 +605,12 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                   contentEditable
                   suppressContentEditableWarning
                   onFocus={(e) => {
-                    e.currentTarget.dataset.old = seg.editedText;
+                    e.currentTarget.dataset.old = displayText;
                   }}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing) return;
                     if (e.key === 'Escape') {
-                      e.currentTarget.textContent = e.currentTarget.dataset.old ?? seg.editedText;
+                      e.currentTarget.textContent = e.currentTarget.dataset.old ?? displayText;
                       e.currentTarget.blur();
                     }
                     if (e.key === 'Enter') {
@@ -451,14 +619,15 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                     }
                   }}
                   onBlur={(e) => {
+                    const prev = e.currentTarget.dataset.old ?? displayText;
                     const next = e.currentTarget.textContent ?? '';
-                    if (next !== seg.editedText) {
+                    if (next !== prev) {
                       onUpdateSegment(seg.idx, next);
                       onToast('已保存修改');
                     }
                   }}
                 >
-                  {highlightText(seg.editedText, query)}
+                  {highlightText(displayText, query)}
                 </span>
                 <button
                   type="button"
@@ -467,7 +636,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                   aria-label="复制本行"
                   onClick={async () => {
                     try {
-                      await copyText(seg.editedText);
+                      await copyText(displayText);
                       onToast('已复制本行');
                     } catch (e) {
                       onToast(`复制失败：${e instanceof Error ? e.message : String(e)}`);
@@ -562,6 +731,147 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
         </div>
       )}
 
+      {fillerOpen && (
+        <div
+          className="popup fillerbox"
+          style={{ left: fillerOpen.x, top: fillerOpen.y }}
+        >
+          <div className="spaced">
+            <strong>口水词过滤</strong>
+            <button type="button" className="ico" style={{ minHeight: 24, width: 24 }} onClick={() => setFillerOpen(null)}>
+              <Icon name="close" />
+            </button>
+          </div>
+          <label className="row spaced switch-row">
+            <span>启用口水词过滤</span>
+            <input
+              type="checkbox"
+              checked={config.fillerOn}
+              onChange={(e) => patchFillerConfig({ fillerOn: e.target.checked })}
+            />
+          </label>
+          <div className="tier-list">
+            <label className={config.fillerOn ? '' : 'disabled'}>
+              <input
+                type="checkbox"
+                disabled={!config.fillerOn}
+                checked={config.fillerTiers?.modal ?? true}
+                onChange={(e) =>
+                  patchFillerConfig({ fillerTiers: { ...config.fillerTiers, modal: e.target.checked } })
+                }
+              />
+              <span>
+                <b>语气填充词</b>
+                <small>过滤呃、额、嗯、哎、唉、诶、唔以及英文 um、uh 等纯填充语气词</small>
+              </span>
+            </label>
+            <label className={config.fillerOn ? '' : 'disabled'}>
+              <input
+                type="checkbox"
+                disabled={!config.fillerOn}
+                checked={config.fillerTiers?.stutter ?? true}
+                onChange={(e) =>
+                  patchFillerConfig({ fillerTiers: { ...config.fillerTiers, stutter: e.target.checked } })
+                }
+              />
+              <span>
+                <b>卡顿叠词去重</b>
+                <small>合并它它它、几个几个等重复口吃，不影响慢慢、一层一层等正常叠词</small>
+              </span>
+            </label>
+            <label className={config.fillerOn ? '' : 'disabled'}>
+              <input
+                type="checkbox"
+                disabled={!config.fillerOn}
+                checked={config.fillerTiers?.phrase ?? false}
+                onChange={(e) =>
+                  patchFillerConfig({ fillerTiers: { ...config.fillerTiers, phrase: e.target.checked } })
+                }
+              />
+              <span>
+                <b>口语垫话</b>
+                <small>仅过滤停顿孤立处的那个、就是说、然后呢、怎么说呢</small>
+              </span>
+            </label>
+          </div>
+          <div className="od-stack small">
+            <span>自定义口头禅</span>
+            <div className="tokens">
+              {fillerWordsList.length === 0 ? (
+                <small>尚未添加自定义口头禅</small>
+              ) : (
+                fillerWordsList.map((w, i) => (
+                  <span key={`${w}-${i}`} className="token">
+                    {w}
+                    <button
+                      type="button"
+                      disabled={!config.fillerOn}
+                      aria-label={`移除 ${w}`}
+                      onClick={() =>
+                        patchFillerConfig({
+                          fillerWords: fillerWordsList.filter((_, idx) => idx !== i).join('\n'),
+                        })
+                      }
+                    >
+                      <Icon name="close" />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+            <div className="row">
+              <input
+                type="text"
+                className="grow"
+                disabled={!config.fillerOn}
+                value={newFillerWord}
+                onChange={(e) => setNewFillerWord(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    addFillerWord();
+                  }
+                }}
+                placeholder="输入口头禅后回车，如：对吧"
+              />
+              <button type="button" className="outline" disabled={!config.fillerOn} onClick={addFillerWord}>
+                <Icon name="plus" />
+                添加
+              </button>
+            </div>
+          </div>
+          <details className="rule-adv">
+            <summary>高级：自定义替换规则</summary>
+            <div className="rule-help">
+              <small>每行一条，格式为「查找模式 = 替换结果」，等号两侧各留一个空格，支持正则表达式与捕获组。</small>
+              <div className="rule-examples">
+                <div className="rule-ex"><span>固定错词纠正</span><code>马提斯 = 马蒂斯</code></div>
+                <div className="rule-ex"><span>多种误识别归并</span><code>色制|设置 = 色质</code></div>
+                <div className="rule-ex"><span>保留前标点删「其实吧」</span><code>{'([，。！？])其实吧[，]? = \\1'}</code></div>
+              </div>
+            </div>
+            <textarea
+              rows={3}
+              spellCheck={false}
+              disabled={!config.fillerOn}
+              value={config.fillerRules}
+              placeholder="每行一条：查找模式 = 替换结果"
+              onChange={(e) => patchFillerConfig({ fillerRules: e.target.value })}
+            />
+          </details>
+          <div className={`filler-stat${config.fillerOn ? '' : ' off'}`}>
+            {config.fillerOn ? (
+              <>
+                <span>本篇已过滤 <strong>{filterStats.removed}</strong> 处</span>
+                <span>{filterStats.rawChars.toLocaleString()} 字 → {filterStats.cleanChars.toLocaleString()} 字</span>
+              </>
+            ) : (
+              <span>当前显示原始识别文本</span>
+            )}
+          </div>
+        </div>
+      )}
+
       {hotOpen && (
         <div
           className="popup hotbox"
@@ -583,7 +893,10 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
                   <button
                     type="button"
                     aria-label={`移除 ${w}`}
-                    onClick={() => setHotDraft((prev) => prev.filter((_, idx) => idx !== i))}
+                    onClick={() => {
+                      const next = hotDraft.filter((_, idx) => idx !== i);
+                      void persistHotwords(next);
+                    }}
                   >
                     <Icon name="close" />
                   </button>
@@ -620,6 +933,7 @@ export const ResultPane: React.FC<ResultPaneProps> = ({
             onClick={() => {
               const merged = Array.from(new Set([...hotDraft, ...wordsFromText(newWord)]));
               setHotOpen(null);
+              void persistHotwords(merged);
               onRerunWithHotwords(task, merged);
             }}
           >

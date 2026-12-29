@@ -30,6 +30,10 @@ const DEFAULT_CONFIG: AppConfig = {
   idleUnloadMinutes: 10,
   batchProfile: 'balanced',
   globalHotwords: '',
+  fillerOn: true,
+  fillerTiers: { modal: true, stutter: true, phrase: false },
+  fillerWords: '',
+  fillerRules: '',
   autoSave: true,
   autoSaveFormats: ['txt'],
   saveMode: 'source',
@@ -640,7 +644,13 @@ export const App: React.FC = () => {
           task={currentTask}
           segments={segments}
           audioProgress={currentTask ? (audioProgressMap[currentTask.id] ?? 0) : 0}
-          globalHotwords={config.globalHotwords}
+          config={config}
+          onSaveConfig={handleSaveConfig}
+          onUpdateTaskHotwords={async (t, words) => {
+            await api.updateTaskHotwords(t.id, words);
+            setQueueTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, hotwords: words } : x)));
+            setHistoryTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, hotwords: words } : x)));
+          }}
           onUpdateSegment={async (idx, text) => {
             if (!currentTask) return;
             const newCount = await api.updateSegmentText(currentTask.id, idx, text);

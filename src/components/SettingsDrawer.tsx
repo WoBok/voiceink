@@ -30,7 +30,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onRedetect,
   onCancel,
 }) => {
-  const [draft, setDraft] = useState<AppConfig>(() => ({ ...config }));
+  const [draft, setDraft] = useState<AppConfig>(() => ({
+    ...config,
+    fillerTiers: {
+      modal: config.fillerTiers?.modal ?? true,
+      stutter: config.fillerTiers?.stutter ?? true,
+      phrase: config.fillerTiers?.phrase ?? false,
+    },
+  }));
   const [error, setError] = useState('');
 
   const handleThemeSelect = (mode: ThemeMode) => {
@@ -87,6 +94,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
       const normalized: AppConfig = {
         ...draft,
         globalHotwords: wordsFromText(draft.globalHotwords).join('\n'),
+        fillerWords: wordsFromText(draft.fillerWords).join('\n'),
         modelsDir: draft.modelsDir.trim(),
         pythonPath: draft.pythonPath.trim(),
         ffmpegPath: draft.ffmpegPath.trim(),
@@ -195,10 +203,95 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 rows={4}
                 spellCheck={false}
                 value={draft.globalHotwords}
-                placeholder="每行输入一个热词（可选）"
+                placeholder="每行输入一个热词"
                 onChange={(e) => setDraft({ ...draft, globalHotwords: e.target.value })}
               />
             </label>
+          </fieldset>
+
+          <fieldset>
+            <h3>口水词过滤</h3>
+            <label className="row" style={{ cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={draft.fillerOn}
+                onChange={(e) => setDraft({ ...draft, fillerOn: e.target.checked })}
+              />
+              默认开启口水词过滤，自动保存也会同步生效
+            </label>
+
+            <div className="tier-list">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draft.fillerTiers.modal}
+                  onChange={(e) =>
+                    setDraft({ ...draft, fillerTiers: { ...draft.fillerTiers, modal: e.target.checked } })
+                  }
+                />
+                <span>
+                  <b>语气填充词</b>
+                  <small>过滤呃、额、嗯、哎、唉、诶、唔以及英文 um、uh 等纯填充语气词</small>
+                </span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draft.fillerTiers.stutter}
+                  onChange={(e) =>
+                    setDraft({ ...draft, fillerTiers: { ...draft.fillerTiers, stutter: e.target.checked } })
+                  }
+                />
+                <span>
+                  <b>卡顿叠词去重</b>
+                  <small>合并它它它、几个几个等重复口吃，不影响慢慢、一层一层等正常叠词</small>
+                </span>
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={draft.fillerTiers.phrase}
+                  onChange={(e) =>
+                    setDraft({ ...draft, fillerTiers: { ...draft.fillerTiers, phrase: e.target.checked } })
+                  }
+                />
+                <span>
+                  <b>口语垫话</b>
+                  <small>仅过滤停顿孤立处的那个、就是说、然后呢、怎么说呢</small>
+                </span>
+              </label>
+            </div>
+
+            <label className="od-field" style={{ gap: 6 }}>
+              <span>默认自定义口头禅</span>
+              <small>每行或逗号分隔，仅过滤停顿孤立位</small>
+              <textarea
+                rows={2}
+                spellCheck={false}
+                value={draft.fillerWords}
+                placeholder="每行输入一个口头禅"
+                onChange={(e) => setDraft({ ...draft, fillerWords: e.target.value })}
+              />
+            </label>
+
+            <details className="rule-adv">
+              <summary>高级：默认替换规则</summary>
+              <div className="rule-help">
+                <small>每行一条，格式为「查找模式 = 替换结果」，等号两侧各留一个空格，支持正则表达式与捕获组。</small>
+                <div className="rule-examples">
+                  <div className="rule-ex"><span>固定错词纠正</span><code>马提斯 = 马蒂斯</code></div>
+                  <div className="rule-ex"><span>多种误识别归并</span><code>色制|设置 = 色质</code></div>
+                  <div className="rule-ex"><span>保留前标点删「其实吧」</span><code>{'([，。！？])其实吧[，]? = \\1'}</code></div>
+                </div>
+              </div>
+              <textarea
+                rows={3}
+                spellCheck={false}
+                value={draft.fillerRules}
+                placeholder="每行一条：查找模式 = 替换结果"
+                onChange={(e) => setDraft({ ...draft, fillerRules: e.target.value })}
+              />
+            </details>
           </fieldset>
 
           <fieldset>

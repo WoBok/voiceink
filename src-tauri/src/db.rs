@@ -541,6 +541,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_task_hotwords(&self, task_id: &str, hotwords: &[String]) -> Result<(), String> {
+        let json = serde_json::to_string(hotwords).unwrap_or_else(|_| "[]".to_string());
+        self.conn
+            .execute(
+                "UPDATE tasks SET hotwords_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![json, now_ms(), task_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn move_task_to_top(&self, task_id: &str) -> Result<(), String> {
         let max_order: i64 = self
             .conn

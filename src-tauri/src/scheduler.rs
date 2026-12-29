@@ -1,6 +1,7 @@
 use crate::config::ConfigManager;
 use crate::db::{compute_paragraph_idx, now_ms, Database, SegmentRecord, TaskRecord};
 use crate::export::auto_save_task;
+use crate::filler::FillerOptions;
 use crate::media::{cleanup_cache, compute_waveform_bins, extract_audio_wav, probe_media, AudioExtractError};
 use crate::paths::cache_dir;
 use crate::preflight::{check_models, resolve_ffmpeg, run_preflight, ASR_REPO_ID, VAD_REPO_ID};
@@ -759,6 +760,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
             };
 
             if cfg.auto_save && !cfg.auto_save_formats.is_empty() && !segs.is_empty() {
+                let filler_opts = FillerOptions::from_config(&cfg);
                 if let Ok(paths) = auto_save_task(
                     &task.source_dir,
                     &cfg.save_mode,
@@ -766,6 +768,7 @@ async fn run_single_task(app: &AppHandle, task: TaskRecord) -> Result<(), String
                     &task.file_name,
                     &segs,
                     &cfg.auto_save_formats,
+                    &filler_opts,
                 ) {
                     let db = state.db.lock().await;
                     let _ = db.update_task_saved_paths(&task_id, &paths);

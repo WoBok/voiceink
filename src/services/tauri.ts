@@ -62,6 +62,8 @@ export const api = {
     invoke<void>('delete_task', { taskId, removeCache }),
   updateSegmentText: (taskId: string, idx: number, newText: string) =>
     invoke<number>('update_segment_text', { taskId, idx, newText }),
+  updateTaskHotwords: (taskId: string, hotwords: string[]) =>
+    invoke<void>('update_task_hotwords', { taskId, hotwords }),
   getTaskPlainText: (taskId: string) =>
     invoke<string>('get_task_plain_text', { taskId }),
   exportTaskToPath: (taskId: string, format: ExportFormat, targetPath: string) =>

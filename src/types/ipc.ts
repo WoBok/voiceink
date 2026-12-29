@@ -6,12 +6,22 @@ export type CloseBehavior = 'quit' | 'tray';
 export type ExportFormat = 'txt' | 'srt' | 'md';
 export type TaskState = 'wait' | 'audio' | 'vad' | 'asr' | 'done' | 'paused' | 'cancel' | 'error';
 
+export interface FillerTiers {
+  modal: boolean;
+  stutter: boolean;
+  phrase: boolean;
+}
+
 export interface AppConfig {
   version: number;
   loadPolicy: LoadPolicy;
   idleUnloadMinutes: number | null;
   batchProfile: BatchProfile;
   globalHotwords: string;
+  fillerOn: boolean;
+  fillerTiers: FillerTiers;
+  fillerWords: string;
+  fillerRules: string;
   autoSave: boolean;
   autoSaveFormats: ExportFormat[];
   saveMode: SaveMode;

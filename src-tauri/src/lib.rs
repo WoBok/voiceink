@@ -1,6 +1,7 @@
 mod config;
 mod db;
 mod export;
+mod filler;
 mod media;
 mod paths;
 mod preflight;
@@ -11,6 +12,7 @@ mod worker;
 use config::{AppConfig, ConfigLoadOutcome, ConfigManager};
 use db::{now_ms, Database, TaskDetail, TaskRecord};
 use export::{format_paragraphs, write_export_file};
+use filler::FillerOptions;
 use media::{expand_media_paths, probe_media};
 use paths::{cache_dir, config_path, db_path, ensure_dirs};
 use preflight::{resolve_ffmpeg, run_preflight, PreflightReport};
@@ -544,13 +546,38 @@ async fn update_segment_text(
 }
 
 #[tauri::command]
+async fn update_task_hotwords(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    hotwords: Vec<String>,
+) -> Result<(), String> {
+    let cleaned: Vec<String> = {
+        let mut out = Vec::new();
+        for w in hotwords {
+            let t = w.trim().to_string();
+            if !t.is_empty() && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    };
+    let db = state.db.lock().await;
+    db.update_task_hotwords(&task_id, &cleaned)?;
+    drop(db);
+    let _ = app.emit("task-updated", json!({ "taskId": task_id }));
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_task_plain_text(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<String, String> {
+    let cfg = state.config.lock().await.get();
     let db = state.db.lock().await;
     let segs = db.get_segments(&task_id)?;
-    Ok(format_paragraphs(&segs))
+    Ok(format_paragraphs(&segs, &FillerOptions::from_config(&cfg)))
 }
 
 #[tauri::command]
@@ -560,6 +587,7 @@ async fn export_task_to_path(
     format: String,
     target_path: String,
 ) -> Result<String, String> {
+    let cfg = state.config.lock().await.get();
     let (file_name, segs) = {
         let db = state.db.lock().await;
         let t = db.get_task(&task_id)?.ok_or_else(|| "任务不存在".to_string())?;
@@ -567,7 +595,7 @@ async fn export_task_to_path(
         (t.file_name, s)
     };
     let path = PathBuf::from(target_path.trim());
-    write_export_file(&path, &file_name, &segs, &format)?;
+    write_export_file(&path, &file_name, &segs, &format, &FillerOptions::from_config(&cfg))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -769,6 +797,7 @@ pub fn run() {
             archive_task,
             delete_task,
             update_segment_text,
+            update_task_hotwords,
             get_task_plain_text,
             export_task_to_path,
             open_path_in_shell,

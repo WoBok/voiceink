@@ -5,12 +5,34 @@ use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
+pub struct FillerTiers {
+    pub modal: bool,
+    pub stutter: bool,
+    pub phrase: bool,
+}
+
+impl Default for FillerTiers {
+    fn default() -> Self {
+        Self {
+            modal: true,
+            stutter: true,
+            phrase: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub version: u32,
     pub load_policy: String,              // "auto" | "lazy"
     pub idle_unload_minutes: Option<u32>, // 5 | 10 | 30 | null
     pub batch_profile: String,            // "eco" | "balanced" | "fast"
     pub global_hotwords: String,
+    pub filler_on: bool,
+    pub filler_tiers: FillerTiers,
+    pub filler_words: String,
+    pub filler_rules: String,
     pub auto_save: bool,
     pub auto_save_formats: Vec<String>,   // ["txt", "srt", "md"]
     pub save_mode: String,                // "source" | "custom"
@@ -30,6 +52,10 @@ impl Default for AppConfig {
             idle_unload_minutes: Some(10),
             batch_profile: "balanced".to_string(),
             global_hotwords: String::new(),
+            filler_on: true,
+            filler_tiers: FillerTiers::default(),
+            filler_words: String::new(),
+            filler_rules: String::new(),
             auto_save: true,
             auto_save_formats: vec!["txt".to_string()],
             save_mode: "source".to_string(),
@@ -257,6 +283,12 @@ mod tests {
         assert_eq!(cfg.ffmpeg_path, "");
         assert_eq!(cfg.output_dir, "");
         assert_eq!(cfg.global_hotwords, "");
+        assert!(cfg.filler_on);
+        assert!(cfg.filler_tiers.modal);
+        assert!(cfg.filler_tiers.stutter);
+        assert!(!cfg.filler_tiers.phrase);
+        assert_eq!(cfg.filler_words, "");
+        assert_eq!(cfg.filler_rules, "");
     }
 
     #[test]
