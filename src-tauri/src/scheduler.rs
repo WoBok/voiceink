@@ -320,7 +320,6 @@ impl AppState {
 
 fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStreamItem>) {
     tauri::async_runtime::spawn(async move {
-        let mut last_para_chars: usize = 0;
         while let Some(item) = rx.recv().await {
             let ev = match item {
                 WorkerStreamItem::Flush(tx) => {
@@ -352,16 +351,14 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         if matches!(task_row.state.as_str(), "cancel" | "done") {
                             continue;
                         }
-                        let (mut prev_end, mut prev_para, mut prev_text) = match db.get_last_segment_info(&tid) {
-                            Ok(Some((_, e, p, t))) => {
-                                last_para_chars = db.paragraph_char_len(&tid, p).unwrap_or(0);
-                                (Some(e), p, t)
-                            }
-                            _ => {
-                                last_para_chars = 0;
-                                (None, 0, String::new())
-                            }
-                        };
+                        let (mut prev_end, mut prev_para, mut prev_text, mut last_para_chars) =
+                            match db.get_last_segment_info(&tid) {
+                                Ok(Some((_, e, p, t))) => {
+                                    let len = db.paragraph_char_len(&tid, p).unwrap_or(0);
+                                    (Some(e), p, t, len)
+                                }
+                                _ => (None, 0, String::new(), 0usize),
+                            };
 
                         let mut batch_records = Vec::new();
                         for raw in items_raw {
