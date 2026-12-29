@@ -258,6 +258,6 @@ mod tests {
 
         // No hardcoded GPU model or user-specific path
         assert!(!out.contains("4070"));
-        assert!(!out.contains("E:\\AIProjects\\VoiceInkEnvironment"));
+        assert!(!out.contains("NVIDIA GeForce"));
     }
 }

@@ -2,8 +2,8 @@
 
 > **文档状态**：v1.3（已补充队列管理、暂停/取消闭环、自动归档、并发竞态修复、纯规则口水词过滤、工具栏单行自适应收起、单句边框与搜索换行修复、统一圆角图标与桌面端交互打磨）  
 > **目标平台**：Windows 11 x64（不兼容 macOS / Linux 界面规范与进程语义）  
-> **原型参照**：[index.html](file:///C:/Users/WKC_F/AppData/Roaming/Open%20Design/namespaces/release-stable-win/data/projects/funasr-video2text-win-tauri/index.html)（OpenDesign 定型交互原型）  
-> **图标定稿**：[01-wave-to-text.svg](file:///C:/Users/WKC_F/AppData/Roaming/Open%20Design/namespaces/release-stable-win/data/projects/funasr-app-icons-win11/icons/01-wave-to-text.svg)（编号 `01` · 声波化字）
+> **原型参照**：OpenDesign 交互原型定稿  
+> **图标定稿**：[icon.svg](../assets/icon.svg)（编号 `01` · 声波化字）
 
 ---
 

@@ -1,25 +1,59 @@
-# 声印 / VoiceInk
+<p align="center">
+  <img src="assets/icon.svg" width="80" alt="VoiceInk Icon" />
+</p>
 
-Windows 11 本地视频/音频转文字桌面应用（Tauri v2 + React 19 + Fun-ASR-Nano-2512 + fsmn-vad）。
+<h1 align="center">VoiceInk · 声印</h1>
 
-## 核心特性
-- **拖入即识别**：支持单/多音视频文件与文件夹递归扫描，自动抽取 16kHz 单声道音轨、VAD 切片并流式转写中英文混合内容。
-- **极简轻量安装包**：安装包仅包含桌面壳层、前端界面与纯 Python Worker 脚本，**不包含** Python、PyTorch、CUDA、FFmpeg 或模型权重。
-- **环境自动识别 + Agent 修复闭环**：自动发现本机 Python 与 FFmpeg，若缺失则生成基于真实硬件/环境快照的 Markdown 修复提示词；支持 Agent 修复后增量回写 `%APPDATA%\VoiceInk\config.json`，点击「重新检测」热重载即刻通过。
-- **显存彻底归零**：通过 Windows Job Object 守护的独立 Python Worker 进程按需拉起/销毁，释放显存、闲置超时或崩溃退出时显存回到 `0.0 GB`。
-- **双视图就地校对与导出**：纯文本 / 时间轴切换、句级就地编辑（SQLite 持久化）、热词定向重跑（复用缓存）、`.txt / .srt / .md`（UTF-8 with BOM + CRLF）自动保存与手动导出。
+<p align="center">
+  Local Windows 11 desktop video/audio-to-text app powered by <strong>Fun-ASR-Nano-2512</strong> &amp; <strong>fsmn-vad</strong><br />
+  Tauri v2 · React 19 · SQLite
+</p>
 
-## 开发与构建
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+---
+
+## Features
+
+- **Local Transcription**: Drag and drop audio, video, or folders to extract 16 kHz audio via FFmpeg, segment speech with `fsmn-vad`, and transcribe Chinese/English content locally with `Fun-ASR-Nano-2512`.
+- **Lightweight Installer**: The NSIS package is ~2.4 MB and ships only the desktop application and worker scripts, without bundling Python, PyTorch, CUDA, FFmpeg, or model weights.
+- **Environment Check & Setup**: Automatically locates local Python and FFmpeg installations. When dependencies are missing, generates a diagnostic prompt for coding agents to configure an isolated environment and update `config.json`.
+- **Isolated Worker Process**: Runs inference in a separate Python process managed by a Windows Job Object, terminating the worker to release VRAM on manual unload, idle timeout, or exit.
+- **Review & Filtering**: Provides plain-text and timeline views, inline sentence editing, and cached hotword re-runs. Includes lossless rule-based filler filtering with custom terms and regex rules without altering raw transcripts.
+- **Queue & Export**: Supports checkpoint pause/resume, in-place restart, full-text history search, and manual or automatic export to `.txt`, `.srt`, and `.md` (UTF-8 with BOM, CRLF).
+
+## Download & Quick Start
+
+1. Download `VoiceInk_0.1.0_x64-setup.exe` from [Releases](https://github.com/WoBok/voiceink/releases).
+2. Install and launch VoiceInk. If your environment is not ready, click the status bar to run the preflight check or copy the Agent repair prompt to set up an isolated environment automatically.
+3. Select a model directory to download `Fun-ASR-Nano-2512` and `fsmn-vad`, then drag in any video or audio file to start transcribing.
+
+## Requirements
+
+- Windows 11 x64
+- NVIDIA GPU with CUDA-capable driver
+- Python 3.10–3.12 x64 (isolated virtual environment recommended) with CUDA PyTorch, `funasr`, `modelscope`, `torchaudio`, `soundfile`, and `numpy`
+- FFmpeg (`ffmpeg.exe` + `ffprobe.exe`)
+
+## Build from Source
+
 ```powershell
 npm install
-npm run build
 npm run tauri dev
 ```
 
-打包 Windows NSIS 安装包：
+Build the Windows NSIS installer:
+
 ```powershell
 npx tauri build --bundles nsis
 ```
 
-安装包输出于 `src-tauri\target\release\bundle\nsis\`。
-详细设计与技术规格见 [docs/SPEC.md](docs/SPEC.md)。
+The installer will be output to `src-tauri\target\release\bundle\nsis\`.
+
+For architecture and detailed specifications, see [docs/SPEC.md](docs/SPEC.md).
+
+## License
+
+[MIT](LICENSE) © 2026 WoBok
