@@ -121,7 +121,7 @@ export const TaskList: React.FC<TaskListProps> = ({
     task: TaskRecord;
     id: string;
     fromIndex: number;
-    overIndex: number;
+    dropGap: number;
     left: number;
     width: number;
     initialY: number;
@@ -137,11 +137,12 @@ export const TaskList: React.FC<TaskListProps> = ({
     startY: number;
     left: number;
     width: number;
+    height: number;
     offsetY: number;
     lastY: number;
     lastDx: number;
     started: boolean;
-    overIndex: number;
+    dropGap: number;
   } | null>(null);
   const queueTasksRef = useRef<TaskRecord[]>(queueTasks);
   queueTasksRef.current = queueTasks;
@@ -169,11 +170,12 @@ export const TaskList: React.FC<TaskListProps> = ({
       startY: e.clientY,
       left: cardRect.left,
       width: cardRect.width,
+      height: cardRect.height,
       offsetY: initialOffsetY,
       lastY: cardRect.top,
       lastDx: 0,
       started: false,
-      overIndex: index,
+      dropGap: index,
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -181,6 +183,7 @@ export const TaskList: React.FC<TaskListProps> = ({
       if (!state) return;
       const dx = Math.max(-14, Math.min(14, (ev.clientX - state.startX) * 0.25));
       const y = ev.clientY - state.offsetY;
+      const ghostCenterY = y + state.height / 2;
       state.lastDx = dx;
       state.lastY = y;
 
@@ -194,28 +197,28 @@ export const TaskList: React.FC<TaskListProps> = ({
       }
 
       if (ghostRef.current) {
-        ghostRef.current.style.transform = `translate3d(${dx}px, ${y}px, 0) rotate(-1.6deg) scale(1.02)`;
+        ghostRef.current.style.transform = `translate3d(${dx}px, ${y}px, 0) rotate(1.6deg) scale(1.02)`;
       }
 
       const list = queueTasksRef.current;
-      let over = list.length - 1;
+      let gap = list.length;
       for (let i = 0; i < list.length; i += 1) {
         const el = cardRefs.current[list[i].id];
         if (!el) continue;
         const rect = el.getBoundingClientRect();
-        if (ev.clientY < rect.top + rect.height / 2) {
-          over = i;
+        if (ghostCenterY < rect.top + rect.height / 2) {
+          gap = i;
           break;
         }
       }
-      const prevOver = state.overIndex;
-      state.overIndex = over;
-      if (over !== prevOver || !ghostRef.current) {
+      const prevGap = state.dropGap;
+      state.dropGap = gap;
+      if (gap !== prevGap || !ghostRef.current) {
         setDragVisual({
           task: state.task,
           id: state.id,
           fromIndex: state.fromIndex,
-          overIndex: over,
+          dropGap: gap,
           left: state.left,
           width: state.width,
           initialY: y,
@@ -236,11 +239,13 @@ export const TaskList: React.FC<TaskListProps> = ({
         window.setTimeout(() => {
           suppressClickRef.current = false;
         }, 0);
-        if (commit && state.overIndex !== state.fromIndex) {
+        const isNoop = state.dropGap === state.fromIndex || state.dropGap === state.fromIndex + 1;
+        if (commit && !isNoop) {
+          const targetIndex = state.dropGap > state.fromIndex ? state.dropGap - 1 : state.dropGap;
           const ids = queueTasksRef.current.map((t) => t.id);
           const [moved] = ids.splice(state.fromIndex, 1);
           if (moved) {
-            ids.splice(state.overIndex, 0, moved);
+            ids.splice(targetIndex, 0, moved);
             onReorderRef.current(ids);
           }
         }
@@ -390,13 +395,13 @@ export const TaskList: React.FC<TaskListProps> = ({
             const dropBefore =
               !historyOn &&
               dragVisual !== null &&
-              dragVisual.overIndex < dragVisual.fromIndex &&
-              idx === dragVisual.overIndex;
+              dragVisual.dropGap < dragVisual.fromIndex &&
+              idx === dragVisual.dropGap;
             const dropAfter =
               !historyOn &&
               dragVisual !== null &&
-              dragVisual.overIndex > dragVisual.fromIndex &&
-              idx === dragVisual.overIndex;
+              dragVisual.dropGap > dragVisual.fromIndex + 1 &&
+              idx === dragVisual.dropGap - 1;
             return (
               <div
                 key={t.id}
@@ -711,7 +716,7 @@ export const TaskList: React.FC<TaskListProps> = ({
             style={{
               left: dragVisual.left,
               width: dragVisual.width,
-              transform: `translate3d(${dragVisual.initialDx}px, ${dragVisual.initialY}px, 0) rotate(-1.6deg) scale(1.02)`,
+              transform: `translate3d(${dragVisual.initialDx}px, ${dragVisual.initialY}px, 0) rotate(1.6deg) scale(1.02)`,
             }}
           >
             <div className="row task-head">
