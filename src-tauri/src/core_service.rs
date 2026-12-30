@@ -1615,6 +1615,15 @@ pub fn export_task_core(
             "覆盖已有文件属于破坏性操作，请在设置中开启允许删除与覆盖操作",
         ));
     }
+    if let Some(raw) = output_path.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !Path::new(raw).is_absolute() {
+            return Err(ApiError::new(
+                400,
+                "RELATIVE_PATH_NOT_ALLOWED",
+                "导出路径必须为绝对路径",
+            ));
+        }
+    }
     let task = db
         .get_task(task_id)
         .map_err(|e| ApiError::new(500, "DB_ERROR", e))?

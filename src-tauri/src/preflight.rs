@@ -154,6 +154,16 @@ pub fn query_gpu() -> GpuTelemetry {
     }
 }
 
+fn parse_cuda_version_from_nvidia_smi(output: &str) -> String {
+    let Ok(re) = regex::Regex::new(r"CUDA(?:\s+[A-Za-z]+)*\s+Version:\s*([0-9]+(?:\.[0-9]+)*)") else {
+        return String::new();
+    };
+    re.captures(output)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
 fn query_nvidia_cuda_version() -> String {
     static CACHED_CUDA_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     if let Ok(guard) = CACHED_CUDA_VERSION.lock() {
@@ -168,20 +178,12 @@ fn query_nvidia_cuda_version() -> String {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(o) = run_command_with_timeout(cmd, Duration::from_secs(5)) {
         let s = String::from_utf8_lossy(&o.stdout);
-        if let Some(pos) = s.find("CUDA Version:") {
-            let tail = s[pos + "CUDA Version:".len()..].trim_start();
-            let ver = tail
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('|')
-                .to_string();
-            if !ver.is_empty() {
-                if let Ok(mut guard) = CACHED_CUDA_VERSION.lock() {
-                    *guard = Some(ver.clone());
-                }
-                return ver;
+        let ver = parse_cuda_version_from_nvidia_smi(&s);
+        if !ver.is_empty() {
+            if let Ok(mut guard) = CACHED_CUDA_VERSION.lock() {
+                *guard = Some(ver.clone());
             }
+            return ver;
         }
     }
     String::new()
@@ -1040,6 +1042,15 @@ mod tests {
     }
 
     #[test]
+    fn parses_cuda_and_cuda_umd_version_headers() {
+        let legacy = "| NVIDIA-SMI 560.94   Driver Version: 560.94   CUDA Version: 12.6     |";
+        assert_eq!(parse_cuda_version_from_nvidia_smi(legacy), "12.6");
+        let modern = "| NVIDIA-SMI 621.24                 KMD Version: 621.24        CUDA UMD Version: 13.5     |";
+        assert_eq!(parse_cuda_version_from_nvidia_smi(modern), "13.5");
+        assert_eq!(parse_cuda_version_from_nvidia_smi("no cuda header here"), "");
+    }
+
+    #[test]
     fn live_user_config_preflight_if_present() {
         let cfg_path = crate::paths::config_path();
         let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
@@ -1059,6 +1070,12 @@ mod tests {
             "Expected 5/5 pass for live config, got {}/{} in {:?}: {:?}",
             report.passed, report.total, elapsed, report.checks
         );
+        if report.gpu.available {
+            assert!(
+                !report.gpu.cuda_version.is_empty(),
+                "Expected non-empty gpu.cuda_version when GPU is available"
+            );
+        }
         assert!(elapsed < Duration::from_secs(60));
     }
 }

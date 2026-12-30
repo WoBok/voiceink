@@ -1,9 +1,10 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use voiceink_lib::ai_client::{
-    call_api_json, discover_live_runtime, ensure_console_utf8, offline_export, offline_export_batch,
-    offline_get_config, offline_get_task, offline_get_transcript, offline_list_tasks,
-    offline_search, offline_status, resolve_to_abs_string, url_encode_component,
+    call_api_json, discover_live_runtime, ensure_console_utf8, make_error_envelope,
+    offline_export, offline_export_batch, offline_get_config, offline_get_task,
+    offline_get_transcript, offline_list_tasks, offline_search, offline_status,
+    url_encode_component,
 };
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -293,6 +294,22 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+fn validate_abs_path(raw: &str, label: &str) -> Result<(), Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if !std::path::Path::new(trimmed).is_absolute() {
+        return Err(make_error_envelope(
+            "RELATIVE_PATH_NOT_ALLOWED",
+            &format!("{}必须为绝对路径: {}", label, trimmed),
+            false,
+            Some("请改传完整的 Windows 绝对路径，或使用 voiceink-cli 自动解析当前目录"),
+        ));
+    }
+    Ok(())
+}
+
 fn dispatch_tool(name: &str, args: &Value) -> Value {
     let online = matches!(discover_live_runtime(), Ok(Some(_)));
     match name {
@@ -308,17 +325,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
         }
         "run_preflight" => call_api_json("POST", "/v1/preflight", Some(args), true, 90),
         "transcribe" => {
-            let mut body = args.clone();
             if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
-                let abs: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(resolve_to_abs_string)
-                    .collect();
-                body["paths"] = json!(abs);
+                for p in arr.iter().filter_map(|v| v.as_str()) {
+                    if let Err(err) = validate_abs_path(p, "音视频路径") {
+                        return err;
+                    }
+                }
             }
             let wait = args.get("waitSeconds").and_then(|v| v.as_u64()).unwrap_or(0).min(120);
-            call_api_json("POST", "/v1/tasks", Some(&body), true, wait + 30)
+            call_api_json("POST", "/v1/tasks", Some(args), true, wait + 30)
         }
         "list_tasks" => {
             let archived = args.get("archived").and_then(|v| v.as_bool());
@@ -488,7 +503,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
                     .get("outputDir")
                     .or_else(|| args.get("outputPath"))
                     .and_then(|v| v.as_str())
-                    .map(resolve_to_abs_string);
+                    .map(String::from);
+                if let Some(ref d) = out_dir {
+                    if let Err(err) = validate_abs_path(d, "导出目录") {
+                        return err;
+                    }
+                }
                 if online {
                     let mut body = json!({
                         "taskIds": ids,
@@ -517,7 +537,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
                     .get("outputPath")
                     .or_else(|| args.get("outputDir"))
                     .and_then(|v| v.as_str())
-                    .map(resolve_to_abs_string);
+                    .map(String::from);
+                if let Some(ref p) = out_path {
+                    if let Err(err) = validate_abs_path(p, "导出路径") {
+                        return err;
+                    }
+                }
                 if online {
                     let mut body = args.clone();
                     if let Some(ref p) = out_path {
@@ -538,7 +563,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
         "load_model" => call_api_json("POST", "/v1/models/load", Some(&json!({})), true, 120),
         "switch_model" => call_api_json("POST", "/v1/models/switch", Some(args), true, 120),
         "release_vram" => call_api_json("POST", "/v1/models/release", Some(&json!({})), true, 30),
-        "download_model" => call_api_json("POST", "/v1/models/download", Some(args), true, 30),
+        "download_model" => {
+            if let Some(dir) = args.get("targetDir").and_then(|v| v.as_str()) {
+                if let Err(err) = validate_abs_path(dir, "模型存放目录") {
+                    return err;
+                }
+            }
+            call_api_json("POST", "/v1/models/download", Some(args), true, 30)
+        }
         "pause_model_download" => call_api_json("POST", "/v1/models/download/pause", Some(&json!({})), true, 30),
         "get_config" => {
             let tid = args.get("taskId").and_then(|v| v.as_str());
@@ -552,7 +584,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
                 offline_get_config(tid)
             }
         }
-        "update_config" => call_api_json("PATCH", "/v1/config", Some(args), true, 30),
+        "update_config" => {
+            if let Some(dir) = args.get("outputDir").and_then(|v| v.as_str()) {
+                if let Err(err) = validate_abs_path(dir, "默认导出目录") {
+                    return err;
+                }
+            }
+            call_api_json("PATCH", "/v1/config", Some(args), true, 30)
+        }
         "update_rules" => call_api_json("PATCH", "/v1/rules", Some(args), true, 30),
         _ => json!({
             "ok": false,
@@ -671,5 +710,40 @@ mod tests {
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 21);
+    }
+
+    #[test]
+    fn mcp_export_transcript_rejects_relative_path() {
+        let resp = dispatch_tool(
+            "export_transcript",
+            &json!({
+                "taskId": "nonexistent_for_validation",
+                "outputPath": "relative.txt"
+            }),
+        );
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "RELATIVE_PATH_NOT_ALLOWED");
+
+        let batch = dispatch_tool(
+            "export_transcript",
+            &json!({
+                "taskIds": ["t1"],
+                "outputDir": "relative\\dir"
+            }),
+        );
+        assert_eq!(batch["ok"], false);
+        assert_eq!(batch["error"]["code"], "RELATIVE_PATH_NOT_ALLOWED");
+    }
+
+    #[test]
+    fn mcp_transcribe_rejects_relative_path() {
+        let resp = dispatch_tool(
+            "transcribe",
+            &json!({
+                "paths": ["relative\\demo.mp4"]
+            }),
+        );
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "RELATIVE_PATH_NOT_ALLOWED");
     }
 }

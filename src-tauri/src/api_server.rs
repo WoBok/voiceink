@@ -988,6 +988,13 @@ async fn download_model_handler(
                 .with_action("指定模型存放目录后重试"),
         );
     }
+    if !std::path::Path::new(target_dir.trim()).is_absolute() {
+        return err_response(ApiError::new(
+            400,
+            "RELATIVE_PATH_NOT_ALLOWED",
+            "模型存放目录必须为绝对路径",
+        ));
+    }
     let ids = req.model_ids.unwrap_or_else(|| vec![MODEL_FUN_ASR_NANO.to_string()]);
     for id in &ids {
         if id != MODEL_FUN_ASR_NANO && id != MODEL_SENSEVOICE_SMALL {
