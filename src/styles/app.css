@@ -555,10 +555,54 @@ body.queue-reordering * {
   cursor: grabbing !important;
 }
 
+body.queue-reordering .cards .task {
+  pointer-events: none;
+}
+
+body.queue-reordering .task:hover {
+  border-color: var(--line);
+}
+
+body.queue-reordering .task.selected:hover {
+  border-color: var(--wave);
+}
+
+body.queue-reordering .task:hover .quick,
+body.queue-reordering .task:focus-within .quick {
+  display: none;
+}
+
 .task.is-dragging {
-  opacity: 0.55;
-  border-style: dashed;
-  border-color: var(--action);
+  opacity: 0.28;
+  background: var(--sub);
+  border: 1px dashed var(--line);
+  box-shadow: none;
+}
+
+.task.drag-ghost {
+  position: fixed;
+  top: 0;
+  margin: 0;
+  z-index: 9999;
+  pointer-events: none;
+  will-change: transform;
+  background: var(--paper);
+  opacity: 0.96;
+  border-color: color-mix(in srgb, var(--action) 55%, var(--line));
+  box-shadow:
+    0 16px 34px rgba(15, 23, 42, 0.18),
+    0 4px 12px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='dark'] .task.drag-ghost {
+  box-shadow:
+    0 18px 38px rgba(0, 0, 0, 0.48),
+    0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.task.drag-ghost .drag-handle {
+  opacity: 0.9;
+  color: var(--action);
 }
 
 .task.drop-before::before,
@@ -570,6 +614,7 @@ body.queue-reordering * {
   height: 3px;
   border-radius: 2px;
   background: var(--action);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--action) 45%, transparent);
   pointer-events: none;
 }
 

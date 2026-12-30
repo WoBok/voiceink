@@ -118,15 +118,28 @@ export const TaskList: React.FC<TaskListProps> = ({
   const [menuTask, setMenuTask] = useState<{ task: TaskRecord; x: number; y: number } | null>(null);
   const [manageMenu, setManageMenu] = useState<{ x: number; y: number } | null>(null);
   const [dragVisual, setDragVisual] = useState<{
+    task: TaskRecord;
     id: string;
     fromIndex: number;
     overIndex: number;
+    left: number;
+    width: number;
+    initialY: number;
+    initialDx: number;
   } | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const ghostRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
+    task: TaskRecord;
     id: string;
     fromIndex: number;
+    startX: number;
     startY: number;
+    left: number;
+    width: number;
+    offsetY: number;
+    lastY: number;
+    lastDx: number;
     started: boolean;
     overIndex: number;
   } | null>(null);
@@ -145,10 +158,20 @@ export const TaskList: React.FC<TaskListProps> = ({
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, a, .quick, .more-btn')) return;
 
+    const cardRect = e.currentTarget.getBoundingClientRect();
+    const initialOffsetY = e.clientY - cardRect.top;
+
     dragRef.current = {
+      task,
       id: task.id,
       fromIndex: index,
+      startX: e.clientX,
       startY: e.clientY,
+      left: cardRect.left,
+      width: cardRect.width,
+      offsetY: initialOffsetY,
+      lastY: cardRect.top,
+      lastDx: 0,
       started: false,
       overIndex: index,
     };
@@ -156,6 +179,11 @@ export const TaskList: React.FC<TaskListProps> = ({
     const onMove = (ev: PointerEvent) => {
       const state = dragRef.current;
       if (!state) return;
+      const dx = Math.max(-14, Math.min(14, (ev.clientX - state.startX) * 0.25));
+      const y = ev.clientY - state.offsetY;
+      state.lastDx = dx;
+      state.lastY = y;
+
       if (!state.started) {
         if (Math.abs(ev.clientY - state.startY) <= 6) return;
         state.started = true;
@@ -164,6 +192,11 @@ export const TaskList: React.FC<TaskListProps> = ({
         setManageMenu(null);
         document.body.classList.add('queue-reordering');
       }
+
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = `translate3d(${dx}px, ${y}px, 0) rotate(-1.6deg) scale(1.02)`;
+      }
+
       const list = queueTasksRef.current;
       let over = list.length - 1;
       for (let i = 0; i < list.length; i += 1) {
@@ -175,8 +208,20 @@ export const TaskList: React.FC<TaskListProps> = ({
           break;
         }
       }
+      const prevOver = state.overIndex;
       state.overIndex = over;
-      setDragVisual({ id: state.id, fromIndex: state.fromIndex, overIndex: over });
+      if (over !== prevOver || !ghostRef.current) {
+        setDragVisual({
+          task: state.task,
+          id: state.id,
+          fromIndex: state.fromIndex,
+          overIndex: over,
+          left: state.left,
+          width: state.width,
+          initialY: y,
+          initialDx: dx,
+        });
+      }
     };
 
     const finish = (commit: boolean) => {
@@ -650,6 +695,83 @@ export const TaskList: React.FC<TaskListProps> = ({
           )}
         </div>
       )}
+      {!historyOn && dragVisual && (() => {
+        const t = dragVisual.task;
+        const ext = fileExt(t.fileName);
+        const isAudio = AUDIO_EXTENSIONS.includes(ext);
+        const busy = isActive(t);
+        const stageProg = audioProgressMap[t.id] ?? 0;
+        const waitingPhase = getWaitingModelPhase(t, stageProg, modelState);
+        const pct = taskPercent(t, stageProg);
+        return (
+          <div
+            ref={ghostRef}
+            aria-hidden="true"
+            className="task drag-ghost"
+            style={{
+              left: dragVisual.left,
+              width: dragVisual.width,
+              transform: `translate3d(${dragVisual.initialDx}px, ${dragVisual.initialY}px, 0) rotate(-1.6deg) scale(1.02)`,
+            }}
+          >
+            <div className="row task-head">
+              <span className="drag-handle" aria-hidden="true">
+                <Icon name="grip" />
+              </span>
+              <span className={`file-badge ${isAudio ? 'audio' : ext}`}>
+                <Icon name={isAudio ? 'audio' : 'video'} />
+              </span>
+              <div className="od-field grow">
+                <b className="od-truncate">{t.fileName}</b>
+                <small>
+                  {formatClock(t.durationMs)}
+                  <span>·</span>
+                  {formatBytes(t.fileSizeBytes)}
+                </small>
+              </div>
+            </div>
+            <div className="progress">
+              <div className="stages">
+                {busy && (t.state !== 'audio' || waitingPhase === 'after_audio') && (
+                  <span className="tag ok"><Icon name="check" />抽音</span>
+                )}
+                {busy && t.state === 'asr' && (
+                  <span className="tag ok"><Icon name="check" />VAD</span>
+                )}
+                {renderStateTag(t, waitingPhase)}
+                <span className={`pct ${waitingPhase ? 'muted' : busy ? 'blue' : 'muted'}`}>
+                  {waitingPhase
+                    ? '等待就绪'
+                    : busy
+                      ? t.state === 'asr' && t.totalSegments > 0
+                        ? `${t.doneSegments}/${t.totalSegments} 段 · ${pct}%`
+                        : `${pct}%`
+                      : t.state === 'done'
+                        ? `${t.charCount.toLocaleString()} 字`
+                        : t.state === 'wait'
+                          ? '等待处理'
+                          : t.state === 'paused'
+                            ? t.totalSegments > 0
+                              ? `${t.doneSegments}/${t.totalSegments} 段`
+                              : `${pct}%`
+                            : t.state === 'cancel'
+                              ? t.cacheDir
+                                ? '已保留缓存'
+                                : '可重新开始'
+                              : t.state === 'error'
+                                ? '点击重试'
+                                : ''}
+                </span>
+              </div>
+              {(busy || t.state === 'paused') && (
+                <div className="track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                  <span style={{ transform: `scaleX(${pct / 100})` }} />
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </>
   );
 };
