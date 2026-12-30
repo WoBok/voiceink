@@ -29,6 +29,7 @@ const PATHS: Record<string, string> = {
   chip: 'M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
   save: 'M4 3h12l5 5v13H3V3z M8 3v6h8V3 M7 21v-8h10v8',
   more: 'M4 12h.2m7.7 0h.2m7.7 0h.2',
+  grip: 'M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01',
   top: 'M4 4h16M12 21V8m-6 6 6-6 6 6',
   redo: 'M20 11a8 8 0 1 0-1 6 M20 4v7h-7',
   plus: 'M12 5v14M5 12h14',
@@ -69,7 +70,7 @@ export const Icon: React.FC<{ name: string; className?: string }> = ({ name, cla
       </svg>
     );
   }
-  const strokeWidth = name === 'more' || name === 'pause' ? 3 : name === 'upload' ? 1.5 : 1.7;
+  const strokeWidth = name === 'more' || name === 'pause' || name === 'grip' ? 3 : name === 'upload' ? 1.5 : 1.7;
   return (
     <svg
       aria-hidden="true"

@@ -94,18 +94,30 @@ struct PythonProbe {
 }
 
 pub fn query_gpu() -> GpuTelemetry {
-    let mut cmd = Command::new("nvidia-smi");
-    apply_no_window_std(&mut cmd);
-    cmd.args([
-        "--query-gpu=name,memory.used,memory.total,driver_version",
-        "--format=csv,noheader,nounits",
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    let mut output = None;
+    for attempt in 0..2 {
+        let mut cmd = Command::new("nvidia-smi");
+        apply_no_window_std(&mut cmd);
+        cmd.args([
+            "--query-gpu=name,memory.used,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let output = match run_command_with_timeout(cmd, Duration::from_secs(5)) {
-        Some(o) if o.status.success() => o,
-        _ => {
+        if let Some(o) = run_command_with_timeout(cmd, Duration::from_secs(5)) {
+            if o.status.success() {
+                output = Some(o);
+                break;
+            }
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    let output = match output {
+        Some(o) => o,
+        None => {
             return GpuTelemetry {
                 available: false,
                 name: "未检测到 NVIDIA GPU".to_string(),
@@ -143,6 +155,14 @@ pub fn query_gpu() -> GpuTelemetry {
 }
 
 fn query_nvidia_cuda_version() -> String {
+    static CACHED_CUDA_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHED_CUDA_VERSION.lock() {
+        if let Some(ref cached) = *guard {
+            if !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+    }
     let mut cmd = Command::new("nvidia-smi");
     apply_no_window_std(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
@@ -150,12 +170,18 @@ fn query_nvidia_cuda_version() -> String {
         let s = String::from_utf8_lossy(&o.stdout);
         if let Some(pos) = s.find("CUDA Version:") {
             let tail = s[pos + "CUDA Version:".len()..].trim_start();
-            return tail
+            let ver = tail
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .trim_end_matches('|')
                 .to_string();
+            if !ver.is_empty() {
+                if let Ok(mut guard) = CACHED_CUDA_VERSION.lock() {
+                    *guard = Some(ver.clone());
+                }
+                return ver;
+            }
         }
     }
     String::new()
@@ -885,22 +911,57 @@ fn build_python_check_items(selected_py: Option<&PythonProbe>) -> (CheckItem, Ch
 }
 
 fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    use std::io::Read;
     let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return None;
+            }
         }
-    }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(test)]
@@ -953,6 +1014,29 @@ mod tests {
         assert_eq!(deps.code, "pending_python");
         assert!(!is_global);
         assert_eq!(score_python_probe(&timed_out), -100);
+    }
+
+    #[test]
+    fn run_command_with_timeout_handles_large_stdout_without_deadlock() {
+        let mut cmd = Command::new("cmd");
+        apply_no_window_std(&mut cmd);
+        cmd.args([
+            "/C",
+            "for /L %i in (1,1,400) do @echo 01234567890123456789012345678901234567890123456789",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let start = Instant::now();
+        let out = run_command_with_timeout(cmd, Duration::from_secs(5))
+            .expect("command producing >16KB stdout must not deadlock");
+        assert!(out.status.success());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(
+            out.stdout.len() > 8192,
+            "expected >8192 bytes, got {}",
+            out.stdout.len()
+        );
     }
 
     #[test]

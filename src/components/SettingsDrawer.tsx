@@ -70,10 +70,55 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   }));
   const [error, setError] = useState('');
   const [aiStatus, setAiStatus] = useState<AiControlStatus | null>(null);
+  const [togglingAi, setTogglingAi] = useState(false);
 
   useEffect(() => {
     api.getAiControlStatus().then(setAiStatus).catch(() => {});
   }, [config.aiControl?.enabled]);
+
+  const handleToggleAiEnabled = async (enabled: boolean) => {
+    setTogglingAi(true);
+    setError('');
+    setDraft((prev) => ({
+      ...prev,
+      aiControl: {
+        ...DEFAULT_AI_CONTROL,
+        ...prev.aiControl,
+        enabled,
+      },
+    }));
+    try {
+      const next = await api.setAiControlEnabled(enabled);
+      setAiStatus(next);
+      setDraft((prev) => ({
+        ...prev,
+        aiControl: {
+          ...DEFAULT_AI_CONTROL,
+          ...prev.aiControl,
+          enabled: next.enabled,
+        },
+      }));
+      onToast(
+        next.enabled
+          ? next.running
+            ? `AI 控制接口已启动（端口 ${next.port}）`
+            : 'AI 控制接口已开启'
+          : 'AI 控制接口已关闭',
+      );
+    } catch (e) {
+      setDraft((prev) => ({
+        ...prev,
+        aiControl: {
+          ...DEFAULT_AI_CONTROL,
+          ...prev.aiControl,
+          enabled: !enabled,
+        },
+      }));
+      setError(String(e));
+    } finally {
+      setTogglingAi(false);
+    }
+  };
 
   const updateAi = (patch: Partial<AppConfig['aiControl']>) => {
     setDraft((prev) => ({
@@ -588,33 +633,36 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
           <fieldset>
             <h3>AI 控制接口</h3>
-            <label className="row" style={{ cursor: 'pointer' }}>
+            <label className="row" style={{ cursor: togglingAi ? 'wait' : 'pointer' }}>
               <input
                 type="checkbox"
                 checked={draft.aiControl.enabled}
-                onChange={(e) => updateAi({ enabled: e.target.checked })}
+                disabled={togglingAi}
+                onChange={(e) => void handleToggleAiEnabled(e.target.checked)}
               />
               启用 AI 控制接口
             </label>
-            <small className="muted">允许本地 CLI 或 MCP 客户端读取历史并提交转写</small>
+            <small className="muted">切换后立即生效，允许本地 CLI 或 MCP 客户端读取历史并提交转写</small>
 
             <div className="od-row">
               <span className="grow">当前服务状态</span>
               <span
                 className={
-                  aiStatus?.running
-                    ? 'good'
-                    : draft.aiControl.enabled
-                      ? 'blue'
+                  togglingAi
+                    ? 'blue'
+                    : aiStatus?.running
+                      ? 'good'
                       : 'muted'
                 }
               >
-                {aiStatus?.running
-                  ? aiStatus.mode === 'headless'
-                    ? `后台模式运行中 · 端口 ${aiStatus.port}`
-                    : `运行中 · 端口 ${aiStatus.port}`
-                  : draft.aiControl.enabled
-                    ? '保存设置后启动'
+                {togglingAi
+                  ? draft.aiControl.enabled
+                    ? '正在启动…'
+                    : '正在关闭…'
+                  : aiStatus?.running
+                    ? aiStatus.mode === 'headless'
+                      ? `后台模式运行中 · 端口 ${aiStatus.port}`
+                      : `运行中 · 端口 ${aiStatus.port}`
                     : '未启用'}
               </span>
             </div>

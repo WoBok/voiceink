@@ -807,6 +807,59 @@ impl Database {
         Ok(count)
     }
 
+    pub fn update_segments_batch(
+        &mut self,
+        task_id: &str,
+        updates: &[(i64, String)],
+    ) -> Result<(usize, i64), String> {
+        if self.get_task(task_id)?.is_none() {
+            return Err("任务不存在".to_string());
+        }
+        if updates.is_empty() {
+            let count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(LENGTH(REPLACE(REPLACE(REPLACE(edited_text,' ',''),'\n',''),'\r',''))), 0)
+                     FROM segments WHERE task_id = ?1",
+                    params![task_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok((0, count));
+        }
+
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for (idx, new_text) in updates {
+            let affected = tx
+                .execute(
+                    "UPDATE segments SET edited_text = ?1 WHERE task_id = ?2 AND idx = ?3",
+                    params![new_text, task_id, idx],
+                )
+                .map_err(|e| format!("更新分段文本失败: {}", e))?;
+            if affected == 0 {
+                return Err(format!("分段不存在: idx={}", idx));
+            }
+        }
+        let count: i64 = tx
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(REPLACE(REPLACE(REPLACE(edited_text,' ',''),'\n',''),'\r',''))), 0)
+                 FROM segments WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        self.refresh_fts(task_id)?;
+        Ok((updates.len(), count))
+    }
+
     fn refresh_fts(&self, task_id: &str) -> Result<(), String> {
         let file_name: Option<String> = self
             .conn
@@ -933,6 +986,44 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn reorder_queue_tasks(&mut self, ordered_ids: &[String]) -> Result<Vec<String>, String> {
+        let current_ids = self.list_task_ids_by_archived(false)?;
+        if current_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current_set: std::collections::HashSet<String> = current_ids.iter().cloned().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut final_order: Vec<String> = Vec::with_capacity(current_ids.len());
+
+        for raw in ordered_ids {
+            let id = raw.trim();
+            if !id.is_empty() && current_set.contains(id) && seen.insert(id.to_string()) {
+                final_order.push(id.to_string());
+            }
+        }
+        for id in current_ids {
+            if seen.insert(id.clone()) {
+                final_order.push(id);
+            }
+        }
+
+        let now = now_ms();
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let max_order: i64 = tx
+            .query_row("SELECT COALESCE(MAX(sort_order), 0) FROM tasks", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let top = max_order.max(now) + final_order.len() as i64 + 10;
+        for (i, id) in final_order.iter().enumerate() {
+            tx.execute(
+                "UPDATE tasks SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                params![top - i as i64, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(final_order)
     }
 
     pub fn set_task_archived(&self, task_id: &str, archived: bool) -> Result<(), String> {
@@ -1501,6 +1592,100 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].task_id, "ai_1");
         assert!(hits[0].snippet.contains("冷暖关系"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reorder_queue_and_batch_update_segments() {
+        let dir = std::env::temp_dir().join(format!("voiceink_reorder_seg_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("history.db");
+        let mut db = Database::open(&db_file).unwrap();
+
+        for (i, id) in ["q1", "q2", "q3"].iter().enumerate() {
+            let t = TaskRecord {
+                id: (*id).into(),
+                parent_task_id: None,
+                file_name: format!("{}.mp4", id),
+                source_path: format!(r"D:\Videos\{}.mp4", id),
+                source_dir: r"D:\Videos".into(),
+                file_size_bytes: 100,
+                duration_ms: 1000,
+                state: "wait".into(),
+                error_code: None,
+                error_message: None,
+                total_segments: 2,
+                done_segments: 2,
+                elapsed_ms: 10,
+                model_id: "fun-asr-nano".into(),
+                hotwords: None,
+                waveform: vec![],
+                saved_paths: vec![],
+                cache_dir: None,
+                is_archived: false,
+                created_at: 100 + i as i64,
+                updated_at: 100 + i as i64,
+                char_count: 0,
+                vad_segments: None,
+                origin: "ui".into(),
+            };
+            db.insert_task(&t).unwrap();
+        }
+
+        // Partial reorder puts q2 first, ignores nonexistent ID, keeps remaining relative order (q3, q1)
+        let final_order = db
+            .reorder_queue_tasks(&["q2".into(), "missing".into(), "q2".into()])
+            .unwrap();
+        assert_eq!(final_order, vec!["q2", "q3", "q1"]);
+        assert_eq!(db.next_waiting_task().unwrap().unwrap().id, "q2");
+
+        db.insert_segments_batch(
+            "q1",
+            &[
+                SegmentRecord {
+                    idx: 0,
+                    start_ms: 0,
+                    end_ms: 1000,
+                    paragraph_idx: 0,
+                    raw_text: "马提斯的色彩".into(),
+                    edited_text: "马提斯的色彩".into(),
+                },
+                SegmentRecord {
+                    idx: 1,
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    paragraph_idx: 0,
+                    raw_text: "色制变化".into(),
+                    edited_text: "色制变化".into(),
+                },
+            ],
+            10,
+        )
+        .unwrap();
+
+        // Missing idx must roll back earlier update in batch
+        assert!(db
+            .update_segments_batch(
+                "q1",
+                &[(0, "不应保存".into()), (99, "不存在".into())]
+            )
+            .is_err());
+        assert_eq!(db.get_segments("q1").unwrap()[0].edited_text, "马提斯的色彩");
+
+        // Valid batch update refreshes char_count and FTS
+        let (cnt, chars) = db
+            .update_segments_batch(
+                "q1",
+                &[(0, "马蒂斯的色彩".into()), (1, "色质变化".into())],
+            )
+            .unwrap();
+        assert_eq!(cnt, 2);
+        assert_eq!(chars, 10);
+        assert_eq!(db.get_task("q1").unwrap().unwrap().char_count, 10);
+        let hits = db.search_segments("马蒂斯", Some(false), 10, 80).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task_id, "q1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

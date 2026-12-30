@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { ModelLifecycleState, TaskRecord } from '../types/ipc';
 import { AUDIO_EXTENSIONS } from '../constants/brand';
 import { fileExt, formatBytes, formatClock, formatDateTime } from '../utils/format';
@@ -17,6 +17,7 @@ interface TaskListProps {
   onHistoryQueryChange: (q: string) => void;
   onSelect: (id: string) => void;
   onPrioritize: (task: TaskRecord) => void;
+  onReorderQueue: (taskIds: string[]) => void;
   onPauseResume: (task: TaskRecord) => void;
   onRequeue: (task: TaskRecord) => void;
   onCancel: (task: TaskRecord) => void;
@@ -99,6 +100,7 @@ export const TaskList: React.FC<TaskListProps> = ({
   onHistoryQueryChange,
   onSelect,
   onPrioritize,
+  onReorderQueue,
   onPauseResume,
   onRequeue,
   onCancel,
@@ -115,6 +117,104 @@ export const TaskList: React.FC<TaskListProps> = ({
 }) => {
   const [menuTask, setMenuTask] = useState<{ task: TaskRecord; x: number; y: number } | null>(null);
   const [manageMenu, setManageMenu] = useState<{ x: number; y: number } | null>(null);
+  const [dragVisual, setDragVisual] = useState<{
+    id: string;
+    fromIndex: number;
+    overIndex: number;
+  } | null>(null);
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const dragRef = useRef<{
+    id: string;
+    fromIndex: number;
+    startY: number;
+    started: boolean;
+    overIndex: number;
+  } | null>(null);
+  const queueTasksRef = useRef<TaskRecord[]>(queueTasks);
+  queueTasksRef.current = queueTasks;
+  const onReorderRef = useRef(onReorderQueue);
+  onReorderRef.current = onReorderQueue;
+  const suppressClickRef = useRef(false);
+
+  const handleCardPointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    task: TaskRecord,
+    index: number,
+  ) => {
+    if (historyOn || queueTasks.length <= 1 || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, a, .quick, .more-btn')) return;
+
+    dragRef.current = {
+      id: task.id,
+      fromIndex: index,
+      startY: e.clientY,
+      started: false,
+      overIndex: index,
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const state = dragRef.current;
+      if (!state) return;
+      if (!state.started) {
+        if (Math.abs(ev.clientY - state.startY) <= 6) return;
+        state.started = true;
+        suppressClickRef.current = true;
+        setMenuTask(null);
+        setManageMenu(null);
+        document.body.classList.add('queue-reordering');
+      }
+      const list = queueTasksRef.current;
+      let over = list.length - 1;
+      for (let i = 0; i < list.length; i += 1) {
+        const el = cardRefs.current[list[i].id];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (ev.clientY < rect.top + rect.height / 2) {
+          over = i;
+          break;
+        }
+      }
+      state.overIndex = over;
+      setDragVisual({ id: state.id, fromIndex: state.fromIndex, overIndex: over });
+    };
+
+    const finish = (commit: boolean) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      document.body.classList.remove('queue-reordering');
+      const state = dragRef.current;
+      dragRef.current = null;
+      setDragVisual(null);
+      if (state?.started) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+        if (commit && state.overIndex !== state.fromIndex) {
+          const ids = queueTasksRef.current.map((t) => t.id);
+          const [moved] = ids.splice(state.fromIndex, 1);
+          if (moved) {
+            ids.splice(state.overIndex, 0, moved);
+            onReorderRef.current(ids);
+          }
+        }
+      }
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+  };
+
+  useEffect(() => {
+    return () => {
+      document.body.classList.remove('queue-reordering');
+    };
+  }, []);
 
   useEffect(() => {
     if (!menuTask && !manageMenu) return;
@@ -234,21 +334,39 @@ export const TaskList: React.FC<TaskListProps> = ({
             </p>
           </div>
         ) : (
-          items.map((t) => {
+          items.map((t, idx) => {
             const ext = fileExt(t.fileName);
             const isAudio = AUDIO_EXTENSIONS.includes(ext);
             const busy = isActive(t);
             const stageProg = audioProgressMap[t.id] ?? 0;
             const waitingPhase = getWaitingModelPhase(t, stageProg, modelState);
             const pct = taskPercent(t, stageProg);
+            const isDragging = !historyOn && dragVisual?.id === t.id;
+            const dropBefore =
+              !historyOn &&
+              dragVisual !== null &&
+              dragVisual.overIndex < dragVisual.fromIndex &&
+              idx === dragVisual.overIndex;
+            const dropAfter =
+              !historyOn &&
+              dragVisual !== null &&
+              dragVisual.overIndex > dragVisual.fromIndex &&
+              idx === dragVisual.overIndex;
             return (
               <div
                 key={t.id}
+                ref={(el) => {
+                  cardRefs.current[t.id] = el;
+                }}
                 role="group"
                 tabIndex={0}
                 aria-label={t.fileName}
-                className={`task${selectedId === t.id ? ' selected' : ''}`}
-                onClick={() => onSelect(t.id)}
+                className={`task${selectedId === t.id ? ' selected' : ''}${isDragging ? ' is-dragging' : ''}${dropBefore ? ' drop-before' : ''}${dropAfter ? ' drop-after' : ''}`}
+                onPointerDown={(e) => handleCardPointerDown(e, t, idx)}
+                onClick={() => {
+                  if (suppressClickRef.current) return;
+                  onSelect(t.id);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -257,6 +375,11 @@ export const TaskList: React.FC<TaskListProps> = ({
                 }}
               >
                 <div className="row task-head">
+                  {!historyOn && queueTasks.length > 1 && (
+                    <span className="drag-handle" title="拖拽调整队列顺序" aria-hidden="true">
+                      <Icon name="grip" />
+                    </span>
+                  )}
                   <span className={`file-badge ${isAudio ? 'audio' : ext}`}>
                     <Icon name={isAudio ? 'audio' : 'video'} />
                   </span>

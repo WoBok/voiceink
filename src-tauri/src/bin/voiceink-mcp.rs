@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use voiceink_lib::ai_client::{
-    call_api_json, discover_live_runtime, ensure_console_utf8, offline_export, offline_get_task,
-    offline_get_transcript, offline_list_tasks, offline_search, offline_status,
-    resolve_to_abs_string, url_encode_component,
+    call_api_json, discover_live_runtime, ensure_console_utf8, offline_export, offline_export_batch,
+    offline_get_config, offline_get_task, offline_get_transcript, offline_list_tasks,
+    offline_search, offline_status, resolve_to_abs_string, url_encode_component,
 };
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -86,16 +86,28 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "control_task",
-            "description": "控制任务状态：pause、resume、cancel 或 rerun。",
+            "description": "控制单个任务：pause、resume、cancel、rerun、prioritize（插队置顶）、archive 或 unarchive。",
             "inputSchema": {
                 "type": "object",
                 "required": ["taskId", "action"],
                 "properties": {
                     "taskId": { "type": "string" },
-                    "action": { "type": "string", "enum": ["pause", "resume", "cancel", "rerun"] },
+                    "action": { "type": "string", "enum": ["pause", "resume", "cancel", "rerun", "prioritize", "archive", "unarchive"] },
                     "strategy": { "type": "string", "enum": ["restart", "continue", "switch_back"] },
                     "hotwords": { "type": "array", "items": { "type": "string" } },
                     "useCurrentModel": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "manage_queue",
+            "description": "批量管理当前队列：start_all（全部开始）、pause_all（全部暂停）、cancel_all（全部取消）、reorder（按 taskIds 自定义排序）、clear_stopped 或 clear_queue（后两项需 L3 权限）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["start_all", "pause_all", "cancel_all", "clear_stopped", "clear_queue", "reorder"] },
+                    "taskIds": { "type": "array", "items": { "type": "string" }, "description": "仅 action=reorder 时使用，按期望执行顺序排列的任务 ID 列表" }
                 }
             }
         }),
@@ -144,19 +156,47 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "export_transcript",
-            "description": "导出任务文稿为 txt、srt 或 md 文件。覆盖已有文件需要 L3 权限。",
+            "name": "update_segments",
+            "description": "批量回写校对后的分段文稿到数据库并刷新全文检索索引与字数。",
             "inputSchema": {
                 "type": "object",
-                "required": ["taskId"],
+                "required": ["taskId", "updates"],
                 "properties": {
                     "taskId": { "type": "string" },
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["idx", "text"],
+                            "properties": {
+                                "idx": { "type": "integer" },
+                                "text": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "export_transcript",
+            "description": "导出单个（taskId）或多个（taskIds）任务文稿为 txt、srt 或 md。outputPath/outputDir 支持直接传文件夹并自动按原视频名命名。覆盖已有文件需要 L3 权限。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "taskIds": { "type": "array", "items": { "type": "string" } },
                     "format": { "type": "string", "enum": ["txt", "srt", "md"] },
-                    "outputPath": { "type": "string" },
+                    "outputPath": { "type": "string", "description": "Windows 绝对文件路径或文件夹路径" },
+                    "outputDir": { "type": "string", "description": "批量导出目标文件夹绝对路径" },
                     "applyFilter": { "type": "boolean" },
                     "overwrite": { "type": "boolean" }
                 }
             }
+        }),
+        json!({
+            "name": "load_model",
+            "description": "提前将当前识别模型加载到显存。",
+            "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
             "name": "switch_model",
@@ -189,18 +229,64 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "pause_model_download",
+            "description": "暂停当前正在进行的模型下载。",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "get_config",
+            "description": "读取当前热词、口水词过滤规则、自动保存与性能配置，可选读取指定任务热词。支持零启动离线直读。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "update_config",
+            "description": "更新安全范围内的软件设置（加载策略、闲置释放时间、批处理档位、自动保存与导出目录）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "loadPolicy": { "type": "string", "enum": ["auto", "lazy"] },
+                    "idleUnloadMinutes": { "type": ["integer", "null"] },
+                    "batchProfile": { "type": "string", "enum": ["eco", "balanced", "fast"] },
+                    "autoSave": { "type": "boolean" },
+                    "autoSaveFormats": { "type": "array", "items": { "type": "string", "enum": ["txt", "srt", "md"] } },
+                    "saveMode": { "type": "string", "enum": ["source", "custom"] },
+                    "outputDir": { "type": "string" }
+                }
+            }
+        }),
+        json!({
             "name": "update_rules",
-            "description": "更新全局热词、口水词过滤规则或指定任务热词，写入前校验正则语法。",
+            "description": "更新或增量增删全局热词、口水词过滤词、替换规则或任务热词，写入前校验正则语法。fillerTiers 支持部分字段更新。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "globalHotwords": { "type": "string" },
+                    "addGlobalHotwords": { "type": "array", "items": { "type": "string" } },
+                    "removeGlobalHotwords": { "type": "array", "items": { "type": "string" } },
                     "fillerOn": { "type": "boolean" },
-                    "fillerTiers": { "type": "object" },
+                    "fillerTiers": {
+                        "type": "object",
+                        "properties": {
+                            "modal": { "type": "boolean" },
+                            "stutter": { "type": "boolean" },
+                            "phrase": { "type": "boolean" }
+                        }
+                    },
                     "fillerWords": { "type": "string" },
+                    "addFillerWords": { "type": "array", "items": { "type": "string" } },
+                    "removeFillerWords": { "type": "array", "items": { "type": "string" } },
                     "fillerRules": { "type": "string" },
+                    "addFillerRules": { "type": "array", "items": { "type": "string" } },
+                    "removeFillerRules": { "type": "array", "items": { "type": "string" } },
                     "taskId": { "type": "string" },
-                    "taskHotwords": { "type": "array", "items": { "type": "string" } }
+                    "taskHotwords": { "type": "array", "items": { "type": "string" } },
+                    "addTaskHotwords": { "type": "array", "items": { "type": "string" } },
+                    "removeTaskHotwords": { "type": "array", "items": { "type": "string" } }
                 }
             }
         }),
@@ -292,6 +378,26 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
                 60,
             )
         }
+        "manage_queue" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if action == "reorder" {
+                let ids = args.get("taskIds").cloned().unwrap_or_else(|| json!([]));
+                call_api_json("POST", "/v1/queue/reorder", Some(&json!({ "taskIds": ids })), true, 30)
+            } else {
+                call_api_json("POST", "/v1/queue/control", Some(&json!({ "action": action })), true, 30)
+            }
+        }
+        "update_segments" => {
+            let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
+            let updates = args.get("updates").cloned().unwrap_or_else(|| json!([]));
+            call_api_json(
+                "PATCH",
+                &format!("/v1/tasks/{}/segments", url_encode_component(tid)),
+                Some(&json!({ "updates": updates })),
+                true,
+                30,
+            )
+        }
         "delete_task" => {
             let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
             let del_cache = args.get("deleteCache").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -370,30 +476,83 @@ fn dispatch_tool(name: &str, args: &Value) -> Value {
             }
         }
         "export_transcript" => {
-            let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
             let format = args.get("format").and_then(|v| v.as_str()).unwrap_or("txt");
-            let out_path = args.get("outputPath").and_then(|v| v.as_str()).map(resolve_to_abs_string);
             let apply_filter = args.get("applyFilter").and_then(|v| v.as_bool());
             let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
-            if online {
-                let mut body = args.clone();
-                if let Some(ref p) = out_path {
-                    body["outputPath"] = json!(p);
+            if let Some(arr) = args.get("taskIds").and_then(|v| v.as_array()) {
+                let ids: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                let out_dir = args
+                    .get("outputDir")
+                    .or_else(|| args.get("outputPath"))
+                    .and_then(|v| v.as_str())
+                    .map(resolve_to_abs_string);
+                if online {
+                    let mut body = json!({
+                        "taskIds": ids,
+                        "format": format,
+                        "overwrite": overwrite,
+                    });
+                    if let Some(ref d) = out_dir {
+                        body["outputDir"] = json!(d);
+                    }
+                    if let Some(af) = apply_filter {
+                        body["applyFilter"] = json!(af);
+                    }
+                    call_api_json("POST", "/v1/tasks/export-batch", Some(&body), false, 60)
+                } else {
+                    offline_export_batch(&ids, format, out_dir.as_deref(), apply_filter, overwrite)
                 }
-                call_api_json(
-                    "POST",
-                    &format!("/v1/tasks/{}/export", url_encode_component(tid)),
-                    Some(&body),
-                    false,
-                    30,
-                )
             } else {
-                offline_export(tid, format, out_path.as_deref(), apply_filter, overwrite)
+                let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
+                if tid.trim().is_empty() {
+                    return json!({
+                        "ok": false,
+                        "error": { "code": "MISSING_TASK_ID", "message": "请提供 taskId 或 taskIds" }
+                    });
+                }
+                let out_path = args
+                    .get("outputPath")
+                    .or_else(|| args.get("outputDir"))
+                    .and_then(|v| v.as_str())
+                    .map(resolve_to_abs_string);
+                if online {
+                    let mut body = args.clone();
+                    if let Some(ref p) = out_path {
+                        body["outputPath"] = json!(p);
+                    }
+                    call_api_json(
+                        "POST",
+                        &format!("/v1/tasks/{}/export", url_encode_component(tid)),
+                        Some(&body),
+                        false,
+                        30,
+                    )
+                } else {
+                    offline_export(tid, format, out_path.as_deref(), apply_filter, overwrite)
+                }
             }
         }
+        "load_model" => call_api_json("POST", "/v1/models/load", Some(&json!({})), true, 120),
         "switch_model" => call_api_json("POST", "/v1/models/switch", Some(args), true, 120),
         "release_vram" => call_api_json("POST", "/v1/models/release", Some(&json!({})), true, 30),
         "download_model" => call_api_json("POST", "/v1/models/download", Some(args), true, 30),
+        "pause_model_download" => call_api_json("POST", "/v1/models/download/pause", Some(&json!({})), true, 30),
+        "get_config" => {
+            let tid = args.get("taskId").and_then(|v| v.as_str());
+            if online {
+                let path = match tid.filter(|s| !s.trim().is_empty()) {
+                    Some(t) => format!("/v1/config?taskId={}", url_encode_component(t)),
+                    None => "/v1/config".to_string(),
+                };
+                call_api_json("GET", &path, None, false, 20)
+            } else {
+                offline_get_config(tid)
+            }
+        }
+        "update_config" => call_api_json("PATCH", "/v1/config", Some(args), true, 30),
         "update_rules" => call_api_json("PATCH", "/v1/rules", Some(args), true, 30),
         _ => json!({
             "ok": false,
@@ -494,7 +653,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_initialize_and_tools_list_return_15_tools() {
+    fn mcp_initialize_and_tools_list_return_21_tools() {
         let init_resp = handle_rpc_request(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -511,6 +670,6 @@ mod tests {
         }))
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 21);
     }
 }

@@ -350,6 +350,37 @@ async fn cancel_task(
 }
 
 #[tauri::command]
+async fn set_ai_control_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AiControlStatus, String> {
+    let saved = {
+        let mut cm = state.config.lock().await;
+        let mut next = cm.get();
+        next.ai_control.enabled = enabled;
+        cm.save(next)?
+    };
+    state.events.emit_event(&app, "config-updated", &saved);
+
+    if enabled {
+        if let Err(err) = api_server::start_api_server(&app).await {
+            let mut cm = state.config.lock().await;
+            let mut reverted = cm.get();
+            reverted.ai_control.enabled = false;
+            if let Ok(rev_saved) = cm.save(reverted) {
+                state.events.emit_event(&app, "config-updated", &rev_saved);
+            }
+            return Err(err);
+        }
+    } else {
+        api_server::stop_api_server(&app).await;
+    }
+
+    Ok(get_ai_control_status_snapshot(&app).await)
+}
+
+#[tauri::command]
 async fn start_all_queue_tasks(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -367,7 +398,7 @@ async fn start_all_queue_tasks(
         paused_ids.len() + stopped_ids.len()
     };
     if started > 0 {
-        let _ = app.emit("task-updated", json!({ "bulk": true }));
+        state.events.emit_event(&app, "task-updated", &json!({ "bulk": true }));
         trigger_queue_runner(app);
     }
     Ok(started)
@@ -393,7 +424,7 @@ async fn cancel_all_queue_tasks(
         }
     }
     if !ids.is_empty() {
-        let _ = app.emit("task-updated", json!({ "bulk": true }));
+        state.events.emit_event(&app, "task-updated", &json!({ "bulk": true }));
     }
     Ok(ids.len())
 }
@@ -411,7 +442,7 @@ async fn clear_stopped_queue_tasks(
     };
     remove_orphan_cache_dirs(orphans);
     if !ids.is_empty() {
-        let _ = app.emit("tasks-cleared", json!({ "deletedIds": ids }));
+        state.events.emit_event(&app, "tasks-cleared", &json!({ "deletedIds": ids }));
     }
     Ok(ids)
 }
@@ -437,7 +468,7 @@ async fn clear_queue(
     };
     remove_orphan_cache_dirs(orphans);
     if !ids.is_empty() {
-        let _ = app.emit("tasks-cleared", json!({ "deletedIds": ids }));
+        state.events.emit_event(&app, "tasks-cleared", &json!({ "deletedIds": ids }));
     }
     Ok(ids)
 }
@@ -455,7 +486,7 @@ async fn clear_history(
     };
     remove_orphan_cache_dirs(orphans);
     if !ids.is_empty() {
-        let _ = app.emit("tasks-cleared", json!({ "deletedIds": ids }));
+        state.events.emit_event(&app, "tasks-cleared", &json!({ "deletedIds": ids }));
     }
     Ok(ids)
 }
@@ -468,8 +499,27 @@ async fn prioritize_task(
 ) -> Result<(), String> {
     let db = state.db.lock().await;
     db.move_task_to_top(&task_id)?;
-    let _ = app.emit("task-updated", json!({ "taskId": task_id }));
+    drop(db);
+    state
+        .events
+        .emit_event(&app, "task-updated", &json!({ "taskId": task_id, "reordered": true }));
     Ok(())
+}
+
+#[tauri::command]
+async fn reorder_queue_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_ids: Vec<String>,
+) -> Result<usize, String> {
+    let order = {
+        let mut db = state.db.lock().await;
+        db.reorder_queue_tasks(&task_ids)?
+    };
+    state
+        .events
+        .emit_event(&app, "task-updated", &json!({ "bulk": true, "reordered": true }));
+    Ok(order.len())
 }
 
 #[tauri::command]
@@ -922,6 +972,7 @@ pub fn run() {
             clear_queue,
             clear_history,
             prioritize_task,
+            reorder_queue_tasks,
             rerun_with_hotwords,
             rerun_with_current_model,
             archive_task,
@@ -934,6 +985,7 @@ pub fn run() {
             has_active_work,
             quit_app,
             get_ai_control_status,
+            set_ai_control_enabled,
             reset_ai_control_token,
             get_config_file_path,
         ])

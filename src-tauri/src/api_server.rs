@@ -1,8 +1,10 @@
 use crate::core_service::{
     build_transcript_payload, control_task_core, enqueue_tasks_core, export_task_core,
-    generate_token, remove_orphan_cache_dirs, run_preflight_core, search_history_payload,
-    switch_model_core, update_rules_core, write_audit_log, ApiError, ApiWarning, EnqueueRequest,
-    RulesPatch, TaskSummary, API_VERSION, DEFAULT_TRANSCRIPT_LIMIT_CHARS,
+    export_tasks_batch_core, generate_token, get_config_payload, queue_control_core,
+    remove_orphan_cache_dirs, reorder_queue_core, run_preflight_core, search_history_payload,
+    switch_model_core, update_config_core, update_rules_core, update_segments_core,
+    write_audit_log, ApiError, ApiWarning, ConfigPatch, EnqueueRequest, RulesPatch,
+    SegmentTextUpdate, TaskSummary, API_VERSION, DEFAULT_TRANSCRIPT_LIMIT_CHARS,
 };
 use crate::models::{get_model_spec, normalize_model_id, MODEL_FUN_ASR_NANO, MODEL_SENSEVOICE_SMALL};
 use crate::paths::runtime_path;
@@ -262,6 +264,8 @@ async fn status_handler(
     let queue_busy = *state.queue_busy.lock().await;
     let active_task_id = state.active_task_id.lock().await.clone();
     let download_active = *state.download_active.lock().await;
+    let download_repos = state.active_download_repos.lock().await.clone();
+    let download_progress = state.download_progress.lock().await.clone();
     let queue_count = state.db.lock().await.count_queue_tasks().unwrap_or(0);
     let active_model_id = normalize_model_id(&cfg.model_id);
     let (model_status, _) = check_models(&cfg.models_dir, &active_model_id);
@@ -292,6 +296,8 @@ async fn status_handler(
                 "lifecycle": model_state,
                 "modelsDir": cfg.models_dir,
                 "available": model_status.available_models,
+                "downloadRepos": download_repos,
+                "downloadProgress": download_progress,
             },
             "queue": {
                 "busy": queue_busy,
@@ -796,6 +802,122 @@ async fn export_handler(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ExportBatchReq {
+    task_ids: Vec<String>,
+    format: Option<String>,
+    output_dir: Option<String>,
+    output_path: Option<String>,
+    apply_filter: Option<bool>,
+    overwrite: Option<bool>,
+}
+
+async fn export_batch_handler(
+    AxumState(ctx): AxumState<ApiCtx>,
+    headers: HeaderMap,
+    Json(req): Json<ExportBatchReq>,
+) -> Response {
+    let overwrite = req.overwrite.unwrap_or(false);
+    let mode = match authorize(&ctx, &headers, overwrite).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    write_audit_log(
+        "POST /v1/tasks/export-batch",
+        &format!("count={} overwrite={}", req.task_ids.len(), overwrite),
+    );
+    let dir = req.output_dir.as_deref().or(req.output_path.as_deref());
+    let state = ctx.app.state::<AppState>();
+    let cfg = state.config.lock().await.get();
+    let db = state.db.lock().await;
+    match export_tasks_batch_core(
+        &db,
+        &cfg,
+        &req.task_ids,
+        req.format.as_deref().unwrap_or("txt"),
+        dir,
+        req.apply_filter.unwrap_or(cfg.filler_on),
+        overwrite,
+        cfg.ai_control.allow_destructive,
+    ) {
+        Ok(data) => ok_response(&mode, data, Vec::new()),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSegmentsReq {
+    updates: Vec<SegmentTextUpdate>,
+}
+
+async fn update_segments_handler(
+    AxumState(ctx): AxumState<ApiCtx>,
+    headers: HeaderMap,
+    AxumPath(task_id): AxumPath<String>,
+    Json(req): Json<UpdateSegmentsReq>,
+) -> Response {
+    let mode = match authorize(&ctx, &headers, false).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    write_audit_log(
+        "PATCH /v1/tasks/segments",
+        &format!("task={} count={}", task_id, req.updates.len()),
+    );
+    match update_segments_core(&ctx.app, &task_id, req.updates).await {
+        Ok(v) => ok_response(&mode, v, Vec::new()),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueControlReq {
+    action: String,
+}
+
+async fn queue_control_handler(
+    AxumState(ctx): AxumState<ApiCtx>,
+    headers: HeaderMap,
+    Json(req): Json<QueueControlReq>,
+) -> Response {
+    let needs_destructive = matches!(req.action.as_str(), "clear_stopped" | "clear_queue");
+    let mode = match authorize(&ctx, &headers, needs_destructive).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    let allow_destructive = ctx.app.state::<AppState>().config.lock().await.get().ai_control.allow_destructive;
+    write_audit_log("POST /v1/queue/control", &format!("action={}", req.action));
+    match queue_control_core(&ctx.app, &req.action, allow_destructive).await {
+        Ok(v) => ok_response(&mode, v, Vec::new()),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReorderQueueReq {
+    task_ids: Vec<String>,
+}
+
+async fn reorder_queue_handler(
+    AxumState(ctx): AxumState<ApiCtx>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderQueueReq>,
+) -> Response {
+    let mode = match authorize(&ctx, &headers, false).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    write_audit_log("POST /v1/queue/reorder", &format!("count={}", req.task_ids.len()));
+    match reorder_queue_core(&ctx.app, req.task_ids).await {
+        Ok(v) => ok_response(&mode, v, Vec::new()),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SwitchModelReq {
     model_id: String,
     force_pause: Option<bool>,
@@ -879,6 +1001,78 @@ async fn download_model_handler(
     }
 }
 
+async fn load_model_handler(AxumState(ctx): AxumState<ApiCtx>, headers: HeaderMap) -> Response {
+    let mode = match authorize(&ctx, &headers, false).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    write_audit_log("POST /v1/models/load", "ok");
+    let state = ctx.app.state::<AppState>();
+    match state.ensure_models_loaded(&ctx.app).await {
+        Ok(_) => {
+            let model_state = state.model_state.lock().await.clone();
+            ok_response(&mode, json!({ "loaded": true, "lifecycle": model_state }), Vec::new())
+        }
+        Err(e) => err_response(ApiError::new(500, "MODEL_LOAD_FAILED", e)),
+    }
+}
+
+async fn pause_model_download_handler(AxumState(ctx): AxumState<ApiCtx>, headers: HeaderMap) -> Response {
+    let mode = match authorize(&ctx, &headers, false).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    write_audit_log("POST /v1/models/download/pause", "ok");
+    let state = ctx.app.state::<AppState>();
+    state.pause_model_download(&ctx.app).await;
+    ok_response(&mode, json!({ "paused": true }), Vec::new())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigQuery {
+    task_id: Option<String>,
+}
+
+async fn get_config_handler(
+    AxumState(ctx): AxumState<ApiCtx>,
+    headers: HeaderMap,
+    Query(q): Query<ConfigQuery>,
+) -> Response {
+    let mode = match authorize(&ctx, &headers, false).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    let state = ctx.app.state::<AppState>();
+    let cfg = state.config.lock().await.get();
+    let res = if q.task_id.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        let db = state.db.lock().await;
+        get_config_payload(&cfg, Some(&db), q.task_id.as_deref())
+    } else {
+        get_config_payload(&cfg, None, None)
+    };
+    match res {
+        Ok(v) => ok_response(&mode, v, Vec::new()),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn update_config_handler(
+    AxumState(ctx): AxumState<ApiCtx>,
+    headers: HeaderMap,
+    Json(patch): Json<ConfigPatch>,
+) -> Response {
+    let mode = match authorize(&ctx, &headers, false).await {
+        Ok(m) => m,
+        Err(e) => return err_response(e),
+    };
+    write_audit_log("PATCH /v1/config", "ok");
+    match update_config_core(&ctx.app, patch).await {
+        Ok(v) => ok_response(&mode, v, Vec::new()),
+        Err(e) => err_response(e),
+    }
+}
+
 async fn update_rules_handler(
     AxumState(ctx): AxumState<ApiCtx>,
     headers: HeaderMap,
@@ -900,18 +1094,25 @@ fn build_router(ctx: ApiCtx) -> Router {
         .route("/v1/health", get(health_handler))
         .route("/v1/status", get(status_handler))
         .route("/v1/preflight", post(preflight_handler))
+        .route("/v1/config", get(get_config_handler).patch(update_config_handler))
         .route("/v1/tasks", get(list_tasks_handler).post(create_tasks_handler))
+        .route("/v1/tasks/export-batch", post(export_batch_handler))
         .route("/v1/tasks/:task_id", get(get_task_handler).delete(delete_task_handler))
         .route("/v1/tasks/:task_id/wait", get(wait_task_handler))
         .route("/v1/tasks/:task_id/control", post(control_task_handler))
         .route("/v1/tasks/:task_id/transcript", get(transcript_handler))
+        .route("/v1/tasks/:task_id/segments", patch(update_segments_handler))
         .route("/v1/tasks/:task_id/export", post(export_handler))
+        .route("/v1/queue/control", post(queue_control_handler))
+        .route("/v1/queue/reorder", post(reorder_queue_handler))
         .route("/v1/events", get(events_sse_handler))
         .route("/v1/search", get(search_handler))
+        .route("/v1/models/load", post(load_model_handler))
         .route("/v1/models/switch", post(switch_model_handler))
         .route("/v1/models/release", post(release_vram_handler))
         .route("/v1/models/download", post(download_model_handler))
-        .route("/v1/rules", patch(update_rules_handler))
+        .route("/v1/models/download/pause", post(pause_model_download_handler))
+        .route("/v1/rules", get(get_config_handler).patch(update_rules_handler))
         .with_state(ctx)
 }
 

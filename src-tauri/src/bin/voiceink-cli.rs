@@ -4,9 +4,9 @@ use std::io::{BufRead, BufReader};
 use std::time::Duration;
 use voiceink_lib::ai_client::{
     call_api_json, discover_live_runtime, ensure_console_utf8, ensure_live_runtime,
-    make_error_envelope, offline_export, offline_get_task, offline_get_transcript,
-    offline_list_tasks, offline_search, offline_status, resolve_to_abs_string,
-    url_encode_component,
+    make_error_envelope, offline_export, offline_export_batch, offline_get_config,
+    offline_get_task, offline_get_transcript, offline_list_tasks, offline_search, offline_status,
+    resolve_to_abs_string, url_encode_component,
 };
 
 #[derive(Parser)]
@@ -85,9 +85,10 @@ enum Commands {
         #[arg(long, default_value_t = 120)]
         snippet_chars: usize,
     },
-    /// 导出任务文稿为文件
+    /// 导出任务文稿为文件（支持传入文件夹及多个 taskId 批量导出）
     Export {
-        task_id: String,
+        #[arg(required = true)]
+        task_ids: Vec<String>,
         #[arg(long, default_value = "txt")]
         format: String,
         #[arg(long)]
@@ -97,12 +98,22 @@ enum Commands {
         #[arg(long)]
         overwrite: bool,
     },
-    /// 模型切换、显存释放与下载
+    /// 回写校对后的分段文本
+    Segments {
+        #[command(subcommand)]
+        action: SegmentCommands,
+    },
+    /// 模型加载、切换、显存释放与下载管理
     Model {
         #[command(subcommand)]
         action: ModelCommands,
     },
-    /// 更新全局或任务级热词与过滤规则
+    /// 读取或更新全局/任务配置
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
+    },
+    /// 查询或更新全局/任务级热词与过滤规则
     Rules {
         #[command(subcommand)]
         action: RulesCommands,
@@ -163,10 +174,42 @@ enum TaskCommands {
         #[arg(long)]
         keep_cache: bool,
     },
+    Prioritize {
+        task_id: String,
+    },
+    Archive {
+        task_id: String,
+    },
+    Unarchive {
+        task_id: String,
+    },
+    StartAll,
+    PauseAll,
+    CancelAll,
+    ClearStopped,
+    ClearQueue,
+    Reorder {
+        #[arg(required = true)]
+        task_ids: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SegmentCommands {
+    Update {
+        task_id: String,
+        #[arg(long)]
+        idx: Option<i64>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        from_json: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum ModelCommands {
+    Load,
     Switch {
         model_id: String,
         #[arg(long)]
@@ -183,23 +226,74 @@ enum ModelCommands {
         #[arg(long)]
         target_dir: Option<String>,
     },
+    PauseDownload,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommands {
+    Get {
+        #[arg(long)]
+        task_id: Option<String>,
+    },
+    Set {
+        #[arg(long)]
+        load_policy: Option<String>,
+        #[arg(long)]
+        idle_unload_minutes: Option<String>,
+        #[arg(long)]
+        batch_profile: Option<String>,
+        #[arg(long)]
+        auto_save: Option<bool>,
+        #[arg(long)]
+        auto_save_formats: Option<String>,
+        #[arg(long)]
+        save_mode: Option<String>,
+        #[arg(long)]
+        output_dir: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 enum RulesCommands {
+    Get {
+        #[arg(long)]
+        task_id: Option<String>,
+    },
     Set {
         #[arg(long)]
         global_hotwords: Option<String>,
+        #[arg(long = "add-hotword")]
+        add_global_hotwords: Vec<String>,
+        #[arg(long = "remove-hotword")]
+        remove_global_hotwords: Vec<String>,
         #[arg(long)]
         filler_on: Option<bool>,
         #[arg(long)]
+        filler_modal: Option<bool>,
+        #[arg(long)]
+        filler_stutter: Option<bool>,
+        #[arg(long)]
+        filler_phrase: Option<bool>,
+        #[arg(long)]
         filler_words: Option<String>,
+        #[arg(long = "add-filler-word")]
+        add_filler_words: Vec<String>,
+        #[arg(long = "remove-filler-word")]
+        remove_filler_words: Vec<String>,
         #[arg(long)]
         filler_rules: Option<String>,
+        #[arg(long = "add-filler-rule")]
+        add_filler_rules: Vec<String>,
+        #[arg(long = "remove-filler-rule")]
+        remove_filler_rules: Vec<String>,
         #[arg(long)]
         task_id: Option<String>,
         #[arg(long = "task-hotword")]
         task_hotwords: Vec<String>,
+        #[arg(long = "add-task-hotword")]
+        add_task_hotwords: Vec<String>,
+        #[arg(long = "remove-task-hotword")]
+        remove_task_hotwords: Vec<String>,
     },
 }
 
@@ -390,6 +484,69 @@ fn main() {
                 true,
                 30,
             ),
+            TaskCommands::Prioritize { task_id } => call_api_json(
+                "POST",
+                &format!("/v1/tasks/{}/control", url_encode_component(&task_id)),
+                Some(&json!({ "action": "prioritize" })),
+                true,
+                30,
+            ),
+            TaskCommands::Archive { task_id } => call_api_json(
+                "POST",
+                &format!("/v1/tasks/{}/control", url_encode_component(&task_id)),
+                Some(&json!({ "action": "archive" })),
+                true,
+                30,
+            ),
+            TaskCommands::Unarchive { task_id } => call_api_json(
+                "POST",
+                &format!("/v1/tasks/{}/control", url_encode_component(&task_id)),
+                Some(&json!({ "action": "unarchive" })),
+                true,
+                30,
+            ),
+            TaskCommands::StartAll => call_api_json(
+                "POST",
+                "/v1/queue/control",
+                Some(&json!({ "action": "start_all" })),
+                true,
+                30,
+            ),
+            TaskCommands::PauseAll => call_api_json(
+                "POST",
+                "/v1/queue/control",
+                Some(&json!({ "action": "pause_all" })),
+                true,
+                30,
+            ),
+            TaskCommands::CancelAll => call_api_json(
+                "POST",
+                "/v1/queue/control",
+                Some(&json!({ "action": "cancel_all" })),
+                true,
+                30,
+            ),
+            TaskCommands::ClearStopped => call_api_json(
+                "POST",
+                "/v1/queue/control",
+                Some(&json!({ "action": "clear_stopped" })),
+                true,
+                30,
+            ),
+            TaskCommands::ClearQueue => call_api_json(
+                "POST",
+                "/v1/queue/control",
+                Some(&json!({ "action": "clear_queue" })),
+                true,
+                30,
+            ),
+            TaskCommands::Reorder { task_ids } => call_api_json(
+                "POST",
+                "/v1/queue/reorder",
+                Some(&json!({ "taskIds": task_ids })),
+                true,
+                30,
+            ),
         },
         Commands::Transcript {
             task_id,
@@ -461,7 +618,7 @@ fn main() {
             }
         }
         Commands::Export {
-            task_id,
+            task_ids,
             format,
             output_path,
             raw,
@@ -469,29 +626,83 @@ fn main() {
         } => {
             let abs_out = output_path.as_deref().map(resolve_to_abs_string);
             let apply_filter = if raw { Some(false) } else { None };
-            if let Ok(Some(_)) = discover_live_runtime() {
+            if task_ids.len() == 1 {
+                let task_id = &task_ids[0];
+                if let Ok(Some(_)) = discover_live_runtime() {
+                    let mut body = json!({
+                        "format": format,
+                        "overwrite": overwrite,
+                    });
+                    if let Some(ref p) = abs_out {
+                        body["outputPath"] = json!(p);
+                    }
+                    if raw {
+                        body["applyFilter"] = json!(false);
+                    }
+                    call_api_json(
+                        "POST",
+                        &format!("/v1/tasks/{}/export", url_encode_component(task_id)),
+                        Some(&body),
+                        false,
+                        30,
+                    )
+                } else {
+                    offline_export(task_id, &format, abs_out.as_deref(), apply_filter, overwrite)
+                }
+            } else if let Ok(Some(_)) = discover_live_runtime() {
                 let mut body = json!({
+                    "taskIds": task_ids,
                     "format": format,
                     "overwrite": overwrite,
                 });
                 if let Some(ref p) = abs_out {
-                    body["outputPath"] = json!(p);
+                    body["outputDir"] = json!(p);
                 }
                 if raw {
                     body["applyFilter"] = json!(false);
                 }
-                call_api_json(
-                    "POST",
-                    &format!("/v1/tasks/{}/export", url_encode_component(&task_id)),
-                    Some(&body),
-                    false,
-                    30,
-                )
+                call_api_json("POST", "/v1/tasks/export-batch", Some(&body), false, 60)
             } else {
-                offline_export(&task_id, &format, abs_out.as_deref(), apply_filter, overwrite)
+                offline_export_batch(&task_ids, &format, abs_out.as_deref(), apply_filter, overwrite)
             }
         }
+        Commands::Segments { action } => match action {
+            SegmentCommands::Update {
+                task_id,
+                idx,
+                text,
+                from_json,
+            } => {
+                let updates: Result<Value, Value> = if let Some(path) = from_json {
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+                            .map_err(|e| make_error_envelope("INVALID_JSON", &format!("解析 JSON 文件失败: {}", e), false, None)),
+                        Err(e) => Err(make_error_envelope("IO_ERROR", &format!("读取文件失败: {}", e), false, None)),
+                    }
+                } else if let (Some(i), Some(t)) = (idx, text) {
+                    Ok(json!([{ "idx": i, "text": t }]))
+                } else {
+                    Err(make_error_envelope(
+                        "INVALID_ARGS",
+                        "请同时提供 --idx 与 --text，或使用 --from-json <path>",
+                        false,
+                        None,
+                    ))
+                };
+                match updates {
+                    Ok(arr) => call_api_json(
+                        "PATCH",
+                        &format!("/v1/tasks/{}/segments", url_encode_component(&task_id)),
+                        Some(&json!({ "updates": arr })),
+                        true,
+                        30,
+                    ),
+                    Err(err) => err,
+                }
+            }
+        },
         Commands::Model { action } => match action {
+            ModelCommands::Load => call_api_json("POST", "/v1/models/load", Some(&json!({})), true, 120),
             ModelCommands::Switch {
                 model_id,
                 force_pause,
@@ -520,32 +731,156 @@ fn main() {
                 }
                 call_api_json("POST", "/v1/models/download", Some(&body), true, 30)
             }
+            ModelCommands::PauseDownload => call_api_json("POST", "/v1/models/download/pause", Some(&json!({})), true, 30),
+        },
+        Commands::Config { action } => match action {
+            ConfigCommands::Get { task_id } => {
+                if let Ok(Some(_)) = discover_live_runtime() {
+                    let path = match task_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(t) => format!("/v1/config?taskId={}", url_encode_component(t)),
+                        None => "/v1/config".to_string(),
+                    };
+                    call_api_json("GET", &path, None, false, 20)
+                } else {
+                    offline_get_config(task_id.as_deref())
+                }
+            }
+            ConfigCommands::Set {
+                load_policy,
+                idle_unload_minutes,
+                batch_profile,
+                auto_save,
+                auto_save_formats,
+                save_mode,
+                output_dir,
+            } => {
+                let mut body = json!({});
+                if let Some(v) = load_policy {
+                    body["loadPolicy"] = json!(v);
+                }
+                if let Some(raw_idle) = idle_unload_minutes {
+                    let t = raw_idle.trim().to_ascii_lowercase();
+                    if t == "never" || t == "null" || t == "0" {
+                        body["idleUnloadMinutes"] = Value::Null;
+                    } else if let Ok(n) = t.parse::<u32>() {
+                        body["idleUnloadMinutes"] = json!(n);
+                    } else {
+                        print_result(
+                            &make_error_envelope("INVALID_CONFIG", "idle-unload-minutes 仅支持正整数或 never", false, None),
+                            cli.json,
+                        );
+                        return;
+                    }
+                }
+                if let Some(v) = batch_profile {
+                    body["batchProfile"] = json!(v);
+                }
+                if let Some(v) = auto_save {
+                    body["autoSave"] = json!(v);
+                }
+                if let Some(csv) = auto_save_formats {
+                    let list: Vec<String> = csv
+                        .split(',')
+                        .map(|s| s.trim().trim_start_matches('.').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    body["autoSaveFormats"] = json!(list);
+                }
+                if let Some(v) = save_mode {
+                    body["saveMode"] = json!(v);
+                }
+                if let Some(v) = output_dir {
+                    body["outputDir"] = json!(resolve_to_abs_string(&v));
+                }
+                call_api_json("PATCH", "/v1/config", Some(&body), true, 30)
+            }
         },
         Commands::Rules { action } => match action {
+            RulesCommands::Get { task_id } => {
+                if let Ok(Some(_)) = discover_live_runtime() {
+                    let path = match task_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(t) => format!("/v1/rules?taskId={}", url_encode_component(t)),
+                        None => "/v1/rules".to_string(),
+                    };
+                    call_api_json("GET", &path, None, false, 20)
+                } else {
+                    offline_get_config(task_id.as_deref())
+                }
+            }
             RulesCommands::Set {
                 global_hotwords,
+                add_global_hotwords,
+                remove_global_hotwords,
                 filler_on,
+                filler_modal,
+                filler_stutter,
+                filler_phrase,
                 filler_words,
+                add_filler_words,
+                remove_filler_words,
                 filler_rules,
+                add_filler_rules,
+                remove_filler_rules,
                 task_id,
                 task_hotwords,
+                add_task_hotwords,
+                remove_task_hotwords,
             } => {
                 let mut body = json!({});
                 if let Some(v) = global_hotwords {
                     body["globalHotwords"] = json!(v);
                 }
+                if !add_global_hotwords.is_empty() {
+                    body["addGlobalHotwords"] = json!(add_global_hotwords);
+                }
+                if !remove_global_hotwords.is_empty() {
+                    body["removeGlobalHotwords"] = json!(remove_global_hotwords);
+                }
                 if let Some(v) = filler_on {
                     body["fillerOn"] = json!(v);
+                }
+                if filler_modal.is_some() || filler_stutter.is_some() || filler_phrase.is_some() {
+                    let mut tiers = json!({});
+                    if let Some(v) = filler_modal {
+                        tiers["modal"] = json!(v);
+                    }
+                    if let Some(v) = filler_stutter {
+                        tiers["stutter"] = json!(v);
+                    }
+                    if let Some(v) = filler_phrase {
+                        tiers["phrase"] = json!(v);
+                    }
+                    body["fillerTiers"] = tiers;
                 }
                 if let Some(v) = filler_words {
                     body["fillerWords"] = json!(v);
                 }
+                if !add_filler_words.is_empty() {
+                    body["addFillerWords"] = json!(add_filler_words);
+                }
+                if !remove_filler_words.is_empty() {
+                    body["removeFillerWords"] = json!(remove_filler_words);
+                }
                 if let Some(v) = filler_rules {
                     body["fillerRules"] = json!(v);
                 }
+                if !add_filler_rules.is_empty() {
+                    body["addFillerRules"] = json!(add_filler_rules);
+                }
+                if !remove_filler_rules.is_empty() {
+                    body["removeFillerRules"] = json!(remove_filler_rules);
+                }
                 if let Some(v) = task_id {
                     body["taskId"] = json!(v);
-                    body["taskHotwords"] = json!(task_hotwords);
+                    if !task_hotwords.is_empty() {
+                        body["taskHotwords"] = json!(task_hotwords);
+                    }
+                    if !add_task_hotwords.is_empty() {
+                        body["addTaskHotwords"] = json!(add_task_hotwords);
+                    }
+                    if !remove_task_hotwords.is_empty() {
+                        body["removeTaskHotwords"] = json!(remove_task_hotwords);
+                    }
                 }
                 call_api_json("PATCH", "/v1/rules", Some(&body), true, 30)
             }

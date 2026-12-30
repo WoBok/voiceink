@@ -60,6 +60,8 @@ export const api = {
     invoke<string[]>('clear_history'),
   prioritizeTask: (taskId: string) =>
     invoke<void>('prioritize_task', { taskId }),
+  reorderQueueTasks: (taskIds: string[]) =>
+    invoke<number>('reorder_queue_tasks', { taskIds }),
   rerunWithHotwords: (parentTaskId: string, hotwords: string[]) =>
     invoke<TaskRecord>('rerun_with_hotwords', { parentTaskId, hotwords }),
   rerunWithCurrentModel: (parentTaskId: string) =>
@@ -84,6 +86,8 @@ export const api = {
     invoke<void>('quit_app'),
   getAiControlStatus: () =>
     invoke<AiControlStatus>('get_ai_control_status'),
+  setAiControlEnabled: (enabled: boolean) =>
+    invoke<AiControlStatus>('set_ai_control_enabled', { enabled }),
   resetAiControlToken: () =>
     invoke<AiControlStatus>('reset_ai_control_token'),
 };

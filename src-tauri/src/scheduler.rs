@@ -10,6 +10,7 @@ use crate::preflight::{check_models, resolve_ffmpeg, run_preflight};
 use crate::worker::{WorkerClient, WorkerStreamItem};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -96,11 +97,14 @@ pub struct AppState {
     pub queue_busy: Arc<Mutex<bool>>,
     pub download_active: Arc<Mutex<bool>>,
     pub active_download_repos: Arc<Mutex<Vec<String>>>,
+    pub download_progress: Arc<Mutex<HashMap<String, DownloadProgressPayload>>>,
     pub model_switch_lock: Arc<Mutex<()>>,
     pub model_load_lock: Arc<Mutex<()>>,
     pub switching_model: Arc<Mutex<bool>>,
     pub model_generation: Arc<AtomicU64>,
+    pub preflight_lock: Arc<Mutex<()>>,
     pub cached_preflight: Arc<Mutex<Option<CachedPreflight>>>,
+    pub last_preflight: Arc<Mutex<Option<(Instant, String, crate::preflight::PreflightReport)>>>,
     pub events: Arc<EventBus>,
     pub runtime_info: Arc<Mutex<RuntimeInfo>>,
     pub active_waiters: Arc<AtomicUsize>,
@@ -131,11 +135,14 @@ impl AppState {
             queue_busy: Arc::new(Mutex::new(false)),
             download_active: Arc::new(Mutex::new(false)),
             active_download_repos: Arc::new(Mutex::new(Vec::new())),
+            download_progress: Arc::new(Mutex::new(HashMap::new())),
             model_switch_lock: Arc::new(Mutex::new(())),
             model_load_lock: Arc::new(Mutex::new(())),
             switching_model: Arc::new(Mutex::new(false)),
             model_generation: Arc::new(AtomicU64::new(0)),
+            preflight_lock: Arc::new(Mutex::new(())),
             cached_preflight: Arc::new(Mutex::new(None)),
+            last_preflight: Arc::new(Mutex::new(None)),
             events: Arc::new(EventBus::new(256)),
             runtime_info: Arc::new(Mutex::new(RuntimeInfo {
                 instance_id: uuid::Uuid::new_v4().to_string(),
@@ -164,10 +171,19 @@ impl AppState {
         report: &crate::preflight::PreflightReport,
     ) {
         *self.cached_preflight.lock().await = Some(CachedPreflight::from_report(cfg, report));
+        let key = format!(
+            "{}|{}|{}|{}",
+            cfg.python_path.trim(),
+            cfg.ffmpeg_path.trim(),
+            cfg.models_dir.trim(),
+            normalize_model_id(&cfg.model_id)
+        );
+        *self.last_preflight.lock().await = Some((Instant::now(), key, report.clone()));
     }
 
     pub async fn clear_preflight_cache(&self) {
         *self.cached_preflight.lock().await = None;
+        *self.last_preflight.lock().await = None;
     }
 
     pub async fn abort_active_task(&self, task_id: &str) {
@@ -676,6 +692,7 @@ impl AppState {
         *self.worker.lock().await = Some(Arc::clone(&worker));
         *self.download_active.lock().await = true;
         *self.active_download_repos.lock().await = repos.clone();
+        self.download_progress.lock().await.clear();
         self.emit_model_state(app, "downloading", "正在下载模型权重…", 0).await;
 
         let app_clone = app.clone();
@@ -696,6 +713,7 @@ impl AppState {
             let was_active = *state.download_active.lock().await;
             *state.download_active.lock().await = false;
             state.active_download_repos.lock().await.clear();
+            state.download_progress.lock().await.clear();
 
             match res {
                 Ok(_) => {
@@ -882,7 +900,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                     let repo_index = repos.iter().position(|r| r == &repo).unwrap_or(0);
                     let repo_count = repos.len().max(1);
                     let payload = DownloadProgressPayload {
-                        repo,
+                        repo: repo.clone(),
                         repo_index,
                         repo_count,
                         downloaded_bytes: ev.data.get("downloaded_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -891,6 +909,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         status: "downloading".to_string(),
                         message: String::new(),
                     };
+                    state.download_progress.lock().await.insert(repo, payload.clone());
                     state.events.emit_event(&app, "download-progress", &payload);
                 }
                 "download_done" => {
@@ -899,7 +918,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                     let repo_index = repos.iter().position(|r| r == &repo).unwrap_or(0);
                     let repo_count = repos.len().max(1);
                     let payload = DownloadProgressPayload {
-                        repo,
+                        repo: repo.clone(),
                         repo_index,
                         repo_count,
                         downloaded_bytes: 0,
@@ -908,6 +927,7 @@ fn spawn_event_pump(app: AppHandle, mut rx: mpsc::UnboundedReceiver<WorkerStream
                         status: "done".to_string(),
                         message: "已完成".to_string(),
                     };
+                    state.download_progress.lock().await.insert(repo, payload.clone());
                     state.events.emit_event(&app, "download-progress", &payload);
                 }
                 _ => {}

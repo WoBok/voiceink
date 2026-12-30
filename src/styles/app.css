@@ -531,6 +531,56 @@ textarea::placeholder {
   box-shadow: inset 0 0 0 0.3px var(--wave);
 }
 
+.drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  margin-left: -6px;
+  margin-right: -4px;
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: grab;
+  flex: none;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.task:hover .drag-handle {
+  opacity: 0.85;
+}
+
+body.queue-reordering,
+body.queue-reordering * {
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+
+.task.is-dragging {
+  opacity: 0.55;
+  border-style: dashed;
+  border-color: var(--action);
+}
+
+.task.drop-before::before,
+.task.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--action);
+  pointer-events: none;
+}
+
+.task.drop-before::before {
+  top: -7px;
+}
+
+.task.drop-after::after {
+  bottom: -7px;
+}
+
 .task-head {
   gap: 12px;
 }

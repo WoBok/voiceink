@@ -110,6 +110,7 @@ export const App: React.FC = () => {
   selectedIdRef.current = selectedId;
   const historyOnRef = useRef<boolean>(false);
   historyOnRef.current = historyOn;
+  const preflightInFlightRef = useRef<Promise<PreflightReport | null> | null>(null);
 
   const toast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -154,18 +155,26 @@ export const App: React.FC = () => {
   }, []);
 
   const runPreflight = useCallback(async (reload = true) => {
-    setChecking(true);
-    try {
-      const report = await api.runPreflightCheck(reload);
-      setPreflight(report);
-      setGpu(report.gpu);
-      return report;
-    } catch (e) {
-      toast(`环境检测失败：${String(e)}`);
-      return null;
-    } finally {
-      setChecking(false);
+    if (preflightInFlightRef.current) {
+      return preflightInFlightRef.current;
     }
+    setChecking(true);
+    const task = (async () => {
+      try {
+        const report = await api.runPreflightCheck(reload);
+        setPreflight(report);
+        setGpu(report.gpu);
+        return report;
+      } catch (e) {
+        toast(`环境检测失败：${String(e)}`);
+        return null;
+      } finally {
+        setChecking(false);
+        preflightInFlightRef.current = null;
+      }
+    })();
+    preflightInFlightRef.current = task;
+    return task;
   }, [toast]);
 
   // Initial load
@@ -273,10 +282,13 @@ export const App: React.FC = () => {
       }),
     );
     unlisteners.push(
-      listen<{ taskId?: string; state?: string; progress?: number }>('task-updated', (e) => {
-        const { taskId, state, progress } = e.payload ?? {};
+      listen<{ taskId?: string; state?: string; progress?: number; segmentsUpdated?: boolean }>('task-updated', (e) => {
+        const { taskId, state, progress, segmentsUpdated } = e.payload ?? {};
         if (taskId && progress === 0 && (state === 'wait' || state === 'audio' || state === 'vad')) {
           setAudioProgressMap((prev) => ({ ...prev, [taskId]: 0 }));
+        }
+        if (segmentsUpdated && taskId && selectedIdRef.current === taskId) {
+          refreshSelectedDetail(taskId);
         }
         refreshLists(historyQuery);
       }),
@@ -818,6 +830,22 @@ export const App: React.FC = () => {
               await api.prioritizeTask(t.id);
               await refreshLists(historyQuery);
               toast('已置顶任务');
+            }}
+            onReorderQueue={async (taskIds) => {
+              setQueueTasks((prev) => {
+                const map = new Map(prev.map((t) => [t.id, t]));
+                const ordered = taskIds.map((id) => map.get(id)).filter((x): x is TaskRecord => Boolean(x));
+                const seen = new Set(ordered.map((x) => x.id));
+                const rest = prev.filter((x) => !seen.has(x.id));
+                return [...ordered, ...rest];
+              });
+              try {
+                await api.reorderQueueTasks(taskIds);
+                toast('已更新队列顺序');
+              } catch (e) {
+                await refreshLists(historyQuery);
+                toast(`调整队列顺序失败：${String(e)}`);
+              }
             }}
             onPauseResume={handlePauseResume}
             onRequeue={handleRequeueTask}

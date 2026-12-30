@@ -47,22 +47,41 @@ voiceink-cli.exe transcript <task_id> --format plain --offset-chars 0 --limit-ch
 voiceink-cli.exe transcript <task_id> --format srt --output-mode file --json
 ```
 
-### 5. 导出文稿
+### 5. 导出文稿（支持直接传文件夹与批量导出）
 
 ```powershell
 voiceink-cli.exe export <task_id> --format md --output-path "D:\Notes\demo.md" --json
+voiceink-cli.exe export <task_id> --format txt --output-path "D:\Notes" --json
+voiceink-cli.exe export <id1> <id2> --format txt --output-path "D:\Notes" --json
 ```
 
-### 6. 模型管理与规则维护
+### 6. 回写校对文稿、队列管理与排序
 
 ```powershell
-voiceink-cli.exe model switch sensevoice-small --json
-voiceink-cli.exe model release --json
-voiceink-cli.exe rules set --global-hotwords "声印`nVoiceInk" --json
-voiceink-cli.exe rules set --filler-rules "马提斯 = 马蒂斯" --json
+voiceink-cli.exe segments update <task_id> --idx 0 --text "校对后的文本" --json
+voiceink-cli.exe segments update <task_id> --from-json "D:\edits.json" --json
+voiceink-cli.exe tasks prioritize <task_id> --json
+voiceink-cli.exe tasks reorder <id1> <id2> <id3> --json
+voiceink-cli.exe tasks start-all --json
+voiceink-cli.exe tasks pause-all --json
+voiceink-cli.exe tasks cancel-all --json
+voiceink-cli.exe tasks archive <task_id> --json
 ```
 
-### 7. 实时事件流
+### 7. 模型管理、配置与增量规则维护
+
+```powershell
+voiceink-cli.exe model load --json
+voiceink-cli.exe model switch sensevoice-small --json
+voiceink-cli.exe model release --json
+voiceink-cli.exe model pause-download --json
+voiceink-cli.exe config get --json
+voiceink-cli.exe config set --batch-profile fast --idle-unload-minutes 10 --json
+voiceink-cli.exe rules get --task-id <task_id> --json
+voiceink-cli.exe rules set --add-hotword "切尼尼" --add-filler-word "对吧" --filler-modal true --json
+```
+
+### 8. 实时事件流
 
 ```powershell
 voiceink-cli.exe events --task-id <task_id>
@@ -72,4 +91,5 @@ voiceink-cli.exe events --task-id <task_id>
 
 - 切换模型时若存在活跃 `asr` 任务，默认返回 `MODEL_SWITCH_BLOCKED_BY_ACTIVE_ASR`，需确认后再传 `--force-pause`。
 - 恢复与当前模型不一致的断点任务，需显式传入 `--strategy restart|continue|switch_back`。
-- 删除任务（`tasks delete`）和覆盖导出（`export --overwrite`）需要用户在设置中显式开启「允许删除与覆盖操作」。
+- 删除任务（`tasks delete`）、清理/清空队列（`tasks clear-stopped` / `tasks clear-queue`）和覆盖导出（`export --overwrite`）需要用户在设置中显式开启「允许删除与覆盖操作」。
+- MCP 服务 `voiceink-mcp.exe` 提供 21 个工具（新增 `get_config`、`update_config`、`update_segments`、`manage_queue`、`load_model`、`pause_model_download`，并升级 `control_task`、`export_transcript`、`update_rules`）。

@@ -1,11 +1,13 @@
 use crate::api_server::RuntimeFile;
 use crate::config::load_config_readonly;
 use crate::core_service::{
-    build_transcript_payload, export_task_core, search_history_payload, ApiError, TaskSummary,
-    API_VERSION, DEFAULT_TRANSCRIPT_LIMIT_CHARS,
+    build_transcript_payload, export_task_core, export_tasks_batch_core, get_config_payload,
+    search_history_payload, ApiError, TaskSummary, API_VERSION, DEFAULT_TRANSCRIPT_LIMIT_CHARS,
 };
 use crate::db::Database;
+use crate::models::normalize_model_id;
 use crate::paths::{apply_no_window_std, config_path, db_path, runtime_path};
+use crate::preflight::check_models;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
@@ -383,6 +385,8 @@ pub fn offline_status() -> Value {
     } else {
         0
     };
+    let active_model_id = normalize_model_id(&cfg.model_id);
+    let (model_status, _) = check_models(&cfg.models_dir, &active_model_id);
     ok_offline_envelope(
         json!({
             "runtime": {
@@ -394,8 +398,9 @@ pub fn offline_status() -> Value {
                 "allowDestructive": cfg.ai_control.allow_destructive,
             },
             "model": {
-                "activeModelId": cfg.model_id,
+                "activeModelId": active_model_id,
                 "modelsDir": cfg.models_dir,
+                "available": model_status.available_models,
             },
             "queue": {
                 "busy": false,
@@ -404,6 +409,22 @@ pub fn offline_status() -> Value {
         }),
         Vec::new(),
     )
+}
+
+pub fn offline_get_config(task_id: Option<&str>) -> Value {
+    let cfg = load_config_readonly(&config_path());
+    let db_opt = if task_id.map(|s| !s.trim().is_empty()).unwrap_or(false) && db_path().is_file() {
+        match Database::open_readonly(&db_path()) {
+            Ok(d) => Some(d),
+            Err(e) => return make_error_envelope("DB_ERROR", &e, false, None),
+        }
+    } else {
+        None
+    };
+    match get_config_payload(&cfg, db_opt.as_ref(), task_id) {
+        Ok(data) => ok_offline_envelope(data, Vec::new()),
+        Err(e) => api_err_to_envelope(e),
+    }
 }
 
 pub fn offline_list_tasks(
@@ -520,6 +541,33 @@ pub fn offline_export(
         cfg.ai_control.allow_destructive,
     ) {
         Ok(path) => ok_offline_envelope(json!({ "outputPath": path }), Vec::new()),
+        Err(e) => api_err_to_envelope(e),
+    }
+}
+
+pub fn offline_export_batch(
+    task_ids: &[String],
+    format: &str,
+    output_dir: Option<&str>,
+    apply_filter: Option<bool>,
+    overwrite: bool,
+) -> Value {
+    let cfg = load_config_readonly(&config_path());
+    let db = match Database::open_readonly(&db_path()) {
+        Ok(d) => d,
+        Err(e) => return make_error_envelope("DB_ERROR", &e, false, None),
+    };
+    match export_tasks_batch_core(
+        &db,
+        &cfg,
+        task_ids,
+        format,
+        output_dir,
+        apply_filter.unwrap_or(cfg.filler_on),
+        overwrite,
+        cfg.ai_control.allow_destructive,
+    ) {
+        Ok(data) => ok_offline_envelope(data, Vec::new()),
         Err(e) => api_err_to_envelope(e),
     }
 }
